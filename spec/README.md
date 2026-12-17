@@ -28,23 +28,37 @@ An Infunx source file contains two kinds of code, mixed in one file:
 
 ### 2.1 vooda
 
-- vooda is a CUDA-like GPU language.
+- vooda is a CUDA-like GPU language with **Rust-like high-level syntax**.
 - It compiles down to SPIR-V for cross-platform GPU execution.
 - Name honors CUDA and Voodoo.
 - Approach inspired by early BrookGPU: make all GPUs programmable through a portable IR.
 
-**TODO (syntax not decided):**
-- How vooda code is delimited inside a Rust file (attribute / macro block / keyword).
-- Thread index, shared memory, tile primitives.
-- First-version feature scope.
+**Mixing syntax (DECIDED 12-17): keyword `gpu`.**
+- A GPU function is written as `gpu fn name(...) { ... }` inside a normal Infunx file.
+- Since the source is transpiled anyway, the keyword is translated into whatever internal form is needed.
+- Developers do not write `#[...]` attributes.
+
+### 2.2 vooda memory model (DECIDED 12-17)
+
+- Developers see **shared memory**: host and GPU appear to work on the same data.
+- The **compiler** is responsible for data movement:
+  - inserts explicit `memcpy` (host → device before launch, device → host after);
+  - applies automatic optimizations (e.g. eliminating unnecessary copies).
+- Developers do not manually manage device buffers or copy commands.
+- Goal: GPU programming feels like writing normal Rust over shared memory.
+
+**TODO (not decided):**
+- v1 feature scope: what a first `gpu fn` can contain (types, loops, thread indexing, tiles).
+- Exact syntax of `gpu fn` parameters and the shared-memory view.
 
 ---
 
 ## 3. L1 functions as syntax
 
 - L1 functions are library-level functions that require no device/privilege and no permission check.
-- In Infunx, L1 functions are exposed as **macros / built-in syntax**: developers call them directly, **without writing `use` or `crate`**.
-- The transpiler expands these names into real function calls.
+- In Infunx, L1 functions are exposed as **built-in syntax**: developers call them directly, **without writing `use` or `crate`**.
+- **Binding mechanism (DECIDED 12-17):** L1 functions are resolved at **compile time to a fixed PIC function entry**; the generated code is a **direct `jmp`** to that entry. No runtime address table, no `use`/`crate`.
+- This matches the OS-level fixed-address design (§5): L1 addresses are fixed per version, append-only.
 
 **TODO (not decided):**
 - Naming convention for L1 built-ins (prefix / namespace / bare name).
@@ -78,7 +92,13 @@ Infunx source
 
 ## 6. Open questions
 
-1. vooda/Rust mixing syntax (attribute vs macro block vs keyword).
-2. L1 built-in naming and expansion rules.
-3. vooda v1 feature scope and type system.
+1. L1 built-in naming and full list.
+2. vooda v1 feature scope: types, loops, thread indexing, tiles.
+3. Exact `gpu fn` syntax and shared-memory view.
 4. GPU backend compiler strategy (SPIR-V → Vulkan / Metal / OpenGL binary shaders).
+
+## 7. Decisions log
+
+- 12-17: mixing syntax = `gpu fn` keyword (option C).
+- 12-17: vooda memory model = shared memory view, compiler inserts explicit memcpy + optimizations.
+- 12-17: L1 binding = compile-time direct `jmp` to fixed PIC entry, no `use`/`crate`.
