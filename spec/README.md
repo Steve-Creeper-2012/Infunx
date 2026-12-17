@@ -47,9 +47,45 @@ An Infunx source file contains two kinds of code, mixed in one file:
 - Developers do not manually manage device buffers or copy commands.
 - Goal: GPU programming feels like writing normal Rust over shared memory.
 
+### 2.3 Two-layer syntax (DECIDED 12-17)
+
+vooda has **two layers** — low-level primitives exist but are for deep optimization only:
+
+| Layer | Who uses it | Content |
+|---|---|---|
+| **Built-in functions (high)** | normal developers | call ready-made functions directly as syntax; no thread index / tile / low-level details |
+| **Primitives (low)** | optimization only | thread index, tile, shared memory, explicit control |
+
+Normal developers write built-in function calls. They do **not** see or write primitives. This is the whole point of the abstraction.
+
+### 2.4 Built-in function catalog (DECIDED 12-17)
+
+Available as direct syntax (steve's list):
+
+- **Image / rendering**: pixel brighten, refraction / scattering / reflection, 3D rendering
+- **Math / signal**: sum (reduction), FFT, convolution, matrix multiply, normalization
+- **Crypto**: SHA-256 / SHA-512 (subject to verification — see note)
+- **Gaussian family**: Gaussian blur, Gaussian noise, and other Gaussian-based ops
+
+> Note on SHA: hash algorithms are mostly sequential chaining; GPUs accelerate them only in specific modes (e.g. multi-message parallel hashing). Whether to include them depends on the use case — **TODO: verify actual GPU speedup**.
+
+### 2.5 Dual-backend compilation (DECIDED 12-17)
+
+Single-source heterogeneous = compile the **same** vooda code twice:
+
+```
+gpu fn / built-in
+  ├─ → SPIR-V → GPU backend → GPU execution
+  └─ → CPU multithreaded code → CPU execution (simulation/fallback)
+```
+
+- Runtime picks backend by device capability; on hosts without a GPU, the CPU backend runs with identical semantics.
+- CPU drives the GPU (scheduling, memory via shared memory) so GPUs that cannot manage themselves appear "independent". This is the meaning of **true single-source heterogeneous (even if simulated)**.
+
 **TODO (not decided):**
-- v1 feature scope: what a first `gpu fn` can contain (types, loops, thread indexing, tiles).
-- Exact syntax of `gpu fn` parameters and the shared-memory view.
+- Exact syntax of built-in calls and `gpu fn` parameters.
+- Which built-ins land in v1.
+- Primitive syntax (thread index, tile) — needed eventually, details open.
 
 ---
 
@@ -71,11 +107,13 @@ An Infunx source file contains two kinds of code, mixed in one file:
 ```
 Infunx source
   ├─ CPU part (plain Rust) ──────────────► Rust source ──rustc──► host binary
-  └─ GPU part (vooda syntax) ──► SPIR-V ──► GPU backend compiler ──► GPU binary
+  ├─ vooda part ──► SPIR-V ──► GPU backend compiler ──► GPU binary
+  └─ vooda part ──► CPU multithreaded code ──rustc──► CPU fallback binary
 ```
 
 - Rust syntax passes through **unchanged**.
-- Infunx-only syntax (L1 built-ins, vooda) is expanded into function calls / SPIR-V by the transpiler.
+- Infunx-only syntax (L1 built-ins, vooda) is expanded into function calls / SPIR-V / CPU-parallel code by the transpiler.
+- The vooda part produces **two backends** (§2.5); runtime selects one.
 - No stable ABI promise yet (see §5).
 
 ---
