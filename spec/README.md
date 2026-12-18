@@ -176,7 +176,8 @@ Others (Gaussian noise, normalization, SHA, reflection/refraction) remain in the
 ### 8.3 CPU/Rust part
 
 - Plain Rust code passes through unchanged.
-- L1 built-ins are compile-time direct-`jmp` bindings (§3).
+- L1 built-ins are compile-time direct-`jmp` bindings **in the future OS** (§3).
+- **Current host (macOS App) mode (DECIDED 12-18): the compiler links library functions via a dynamic library.** Fixed-address direct `jmp` is not possible under ASLR; runtime linking resolves the address. Syntax stays identical across modes — only the binding mechanism differs.
 
 ### 8.4 Compiler output
 
@@ -186,3 +187,20 @@ infunx source → transpiler → {
     *.spv  (GPU backend, SPIR-V — interface defined in v0.1, full codegen later)
 }
 ```
+
+---
+
+## 9. GPU status (DECIDED 12-18)
+
+- GPU is **not an external device**. It is a form of **single-source heterogeneous computing** — a compute domain like the CPU.
+- Therefore GPU calls **do not go through L2** (L2 is for real external devices: window, file, network).
+- GPU is implicitly available to developers (no permission gate at call site).
+
+## 10. Binding modes (DECIDED 12-18)
+
+| Mode | Library binding | Address |
+|---|---|---|
+| Current host (macOS App) | dynamic library linking | resolved at runtime (ASLR) |
+| Future OS | fixed-address direct `jmp` to PIC entry | compile-time known, append-only |
+
+Same syntax in both modes; only the compiler's binding backend differs.
