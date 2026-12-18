@@ -273,3 +273,39 @@ v0.1 vooda must have real base semantics — not just syntax placeholders:
 
 - On host (macOS), L1 functions are resolved by **dynamic library linking**; the compiler determines usable addresses at compile time based on environment.
 - Fixed-address direct `jmp` is the future-OS mode only.
+
+---
+
+## 13. Execution model (DECIDED 12-18)
+
+### 13.1 One source, multiple异构 binary segments
+
+- A single Infunx source file compiles into **multiple binary segments** that cooperate — NOT two copies of the same functionality.
+- Each process has a CPU thread/process and GPU machine code available at any time.
+- The compiler decides which segments run on CPU and which on GPU, by hardware strength.
+
+### 13.2 Example: transformer
+
+```
+single Infunx source:
+  embedding(...)   -> CPU segment
+  tensor_op(...)   -> GPU segment
+  output(...)      -> CPU segment
+```
+
+Runtime flow:
+1. CPU runs embedding.
+2. CPU copies commands/data to GPU and rings the doorbell (GPU is always on standby).
+3. GPU runs tensor computation autonomously.
+4. On completion, control returns to CPU, which wakes up and continues with output.
+
+### 13.3 Developer view
+
+- Developer writes **one source file**.
+- The heterogeneity (CPU segment / GPU segment / doorbell handoff) is invisible.
+- Compiler inserts the CPU↔GPU handoff.
+
+### 13.4 GPU toolchain
+
+- SPIR-V toolchain will be installed (via Rust `naga` crate: pure Rust, no Vulkan SDK / brew needed).
+- vooda → SPIR-V 1.6; driver → machine code.
