@@ -143,50 +143,53 @@ Infunx source
 
 ---
 
-## 8. Grammar v0.1 (DECIDED 12-18)
+## 8. Grammar v0.1 / v0.2 (REDEFINED 12-18)
 
-v0.1 is the minimum grammar for the first compiler test. It deliberately supports only what is needed to prove the pipeline.
+> Earlier v0.1 syntax sugar (sum/max/fft/matmul/blur as built-ins) is **removed**.
+> v0.1 is now the **low-level foundation**; automatic high-level ops come in v0.2.
 
-### 8.1 GPU function
+### 8.1 v0.1 Rust-side L1 functions (pure compute, common, complex)
 
-```
-gpu fn <name>(<params>) -> <type> {
-    <Rust-like body>
-}
-```
+These are L1 pure-compute functions available as syntax in v0.1. They are complex but fundamental and commonly used:
 
-- `gpu fn` marks a function whose body is compiled to both SPIR-V (GPU) and CPU-multithreaded code.
-- Parameters and return types use Rust type syntax.
-- Body v0.1 supports: `let`, arithmetic, `for x in slice`, built-in calls.
+- `zip` and other collection operations
+- `sha256` / cryptographic hashes
+- **GUI algorithm**: from a UI tree, compute drawing methods and points; derive each UI element's front/back order (z-order) and covered area. **Does NOT compute per-pixel rendering.**
 
-### 8.2 Built-in functions (v0.1 subset)
+All are L1 (no permission), callable directly, no `use`/`crate`. On host: dynamic-library linking; in OS: fixed-address direct `jmp`.
 
-Called directly as syntax, no import:
+### 8.2 v0.1 vooda syntax (low-level, hard to read)
 
-| Built-in | Meaning |
-|---|---|
-| `sum(slice)` | reduction |
-| `max(slice)` | reduction |
-| `gaussian_blur(slice, sigma)` | image op |
-| `matmul(a, b)` | matrix multiply |
-| `fft(slice)` | Fourier transform |
+v0.1 vooda exposes only the **lowest-level primitives**:
 
-Others (Gaussian noise, normalization, SHA, reflection/refraction) remain in the catalog (§2.4) but are out of v0.1.
+- explicit `memcpy` (host ↔ device)
+- thread index (thread id / block id)
+- tile operations
+- basic compute primitives
 
-### 8.3 CPU/Rust part
+These are deliberately low-level. Automatic high-level operations are **NOT** in v0.1.
 
-- Plain Rust code passes through unchanged.
-- L1 built-ins are compile-time direct-`jmp` bindings **in the future OS** (§3).
-- **Current host (macOS App) mode (DECIDED 12-18): the compiler links library functions via a dynamic library.** Fixed-address direct `jmp` is not possible under ASLR; runtime linking resolves the address. Syntax stays identical across modes — only the binding mechanism differs.
+### 8.3 v0.2 (later, not now)
+
+v0.2 adds compiler-automatic high-level operations:
+- pixel rendering, gaussian blur, sum/reduction, convolution, FFT, matmul, etc.
+
+These were previously (mistakenly) placed in v0.1; they belong here.
 
 ### 8.4 Compiler output
 
 ```
 infunx source → transpiler → {
-    *.rs   (CPU backend, compiled by rustc)
-    *.spv  (GPU backend, SPIR-V — interface defined in v0.1, full codegen later)
+    *.rs      (CPU/Rust side, compiled by rustc; L1 funcs via dynamic lib)
+    *.spv     (vooda → SPIR-V 1.6)
 }
 ```
+
+### 8.5 GPU backend target (DECIDED 12-18)
+
+- SPIR-V **has versions**: 1.0 … 1.6 (latest, 2021, still revised). We target **SPIR-V 1.6** (matches Vulkan 1.3).
+- vooda compiler emits **optimized SPIR-V 1.6**; the driver turns it into machine code.
+- **Metal does not consume SPIR-V natively** (it uses MSL → AIR → metallib). Path: `SPIR-V → SPIRV-Cross → MSL → Metal compiler`. No VM/OS workaround needed for now.
 
 ---
 
@@ -217,9 +220,11 @@ What developers see is a single question per function: **does it need permission
 
 | Developer view | Backing level | Examples |
 |---|---|---|
-| Pure compute (no permission) | L1 | compression, encryption, blur, rendering, sum/max/fft/matmul |
+| Pure compute (no permission) | L1 | compression, encryption, **GUI layout algorithm**, zip, sha256; GPU-side L1 compute funcs also exist |
 | Device access (needs permission) | L2 | mouse, keyboard, disk, screen |
 | FM / ISC shared memory | L3 | publish/subscribe, cross-service communication |
+
+> Note: automatic high-level GPU ops (blur, rendering, sum, fft, matmul, convolution) are **v0.2**, not v0.1. GPU-side L1 pure-compute functions exist in v0.1 but are low-level (see §8.2).
 
 ### 11.2 Permission semantics
 
