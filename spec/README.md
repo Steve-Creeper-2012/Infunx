@@ -240,3 +240,36 @@ The compiler holds an internal table: `function name -> (level, permission requi
   - L1 → direct call (dynamic lib on host, PIC jmp on OS)
   - L2 → entrance call with permission check + error
   - L3 → ISC entrance
+
+---
+
+## 12. Memory boundaries & dual artifact (DECIDED 12-18)
+
+### 12.1 Host memory reality (macOS)
+
+- The compiler decides, based on current device/environment, which memory addresses are usable.
+- **macOS kernel space must not be touched** (user process cannot; enforced by hardware).
+- **A reserved "forbidden zone" is defined** to hold Earth's function library and related data. Generated code must not access it.
+- The compiler emits **address-boundary checks** so generated code cannot cross into kernel space or the forbidden zone.
+
+### 12.2 Dual artifact
+
+- Infunx v0.1 contains BOTH vooda and Rust.
+- The compiler produces **two artifacts**:
+  - **CPU artifact** (Rust source → rustc)
+  - **GPU artifact** (vooda → SPIR-V 1.6)
+- The CPU artifact can **link and launch** the GPU artifact at runtime.
+- The developer sees **one source file**; the dual nature is invisible.
+
+### 12.3 vooda base semantics (v0.1, required)
+
+v0.1 vooda must have real base semantics — not just syntax placeholders:
+- explicit memcpy (host ↔ device)
+- thread index (thread id / block id)
+- tile operations
+- basic compute primitives
+
+### 12.4 Library binding on host
+
+- On host (macOS), L1 functions are resolved by **dynamic library linking**; the compiler determines usable addresses at compile time based on environment.
+- Fixed-address direct `jmp` is the future-OS mode only.
