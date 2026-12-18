@@ -204,3 +204,34 @@ infunx source → transpiler → {
 | Future OS | fixed-address direct `jmp` to PIC entry | compile-time known, append-only |
 
 Same syntax in both modes; only the compiler's binding backend differs.
+
+---
+
+## 11. Syntax sugar & library levels (DECIDED 12-18)
+
+### 11.1 Developer-facing model
+
+Developers do **not** see L1/L2/L3. Levels are an **internal implementation detail** visible only after Infunx is transpiled into vooda + Rust.
+
+What developers see is a single question per function: **does it need permission?**
+
+| Developer view | Backing level | Examples |
+|---|---|---|
+| Pure compute (no permission) | L1 | compression, encryption, blur, rendering, sum/max/fft/matmul |
+| Device access (needs permission) | L2 | mouse, keyboard, disk, screen |
+| FM / ISC shared memory | L3 | publish/subscribe, cross-service communication |
+
+### 11.2 Permission semantics
+
+- L2 functions are compressed to one line of code, but **implicitly check permissions** and **explicitly report errors** on denial.
+- Developers do not write the check; the compiler inserts it.
+- L3 functions (FM / ISC) always route through the L3 entrance.
+
+### 11.3 Rule for the compiler
+
+The compiler holds an internal table: `function name -> (level, permission requirement)`.
+- Developer calls are level-agnostic.
+- After transpile to vooda + Rust, the level determines the binding:
+  - L1 → direct call (dynamic lib on host, PIC jmp on OS)
+  - L2 → entrance call with permission check + error
+  - L3 → ISC entrance
