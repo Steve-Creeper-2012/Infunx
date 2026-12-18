@@ -140,3 +140,49 @@ Infunx source
 - 12-17: mixing syntax = `gpu fn` keyword (option C).
 - 12-17: vooda memory model = shared memory view, compiler inserts explicit memcpy + optimizations.
 - 12-17: L1 binding = compile-time direct `jmp` to fixed PIC entry, no `use`/`crate`.
+
+---
+
+## 8. Grammar v0.1 (DECIDED 12-18)
+
+v0.1 is the minimum grammar for the first compiler test. It deliberately supports only what is needed to prove the pipeline.
+
+### 8.1 GPU function
+
+```
+gpu fn <name>(<params>) -> <type> {
+    <Rust-like body>
+}
+```
+
+- `gpu fn` marks a function whose body is compiled to both SPIR-V (GPU) and CPU-multithreaded code.
+- Parameters and return types use Rust type syntax.
+- Body v0.1 supports: `let`, arithmetic, `for x in slice`, built-in calls.
+
+### 8.2 Built-in functions (v0.1 subset)
+
+Called directly as syntax, no import:
+
+| Built-in | Meaning |
+|---|---|
+| `sum(slice)` | reduction |
+| `max(slice)` | reduction |
+| `gaussian_blur(slice, sigma)` | image op |
+| `matmul(a, b)` | matrix multiply |
+| `fft(slice)` | Fourier transform |
+
+Others (Gaussian noise, normalization, SHA, reflection/refraction) remain in the catalog (§2.4) but are out of v0.1.
+
+### 8.3 CPU/Rust part
+
+- Plain Rust code passes through unchanged.
+- L1 built-ins are compile-time direct-`jmp` bindings (§3).
+
+### 8.4 Compiler output
+
+```
+infunx source → transpiler → {
+    *.rs   (CPU backend, compiled by rustc)
+    *.spv  (GPU backend, SPIR-V — interface defined in v0.1, full codegen later)
+}
+```
