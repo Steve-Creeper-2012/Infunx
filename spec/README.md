@@ -168,7 +168,7 @@ CPU 侧 Rust 透传规则**不变**；vooda 侧升级到 0.2，全量支持 3D �
 - 理由：Windows/Vulkan 原生吃 SPIR-V 零转译；可手工插 SPIR-V 指令做算子调优/深度优化；光追是 SPIR-V 原生扩展（`SPV_KHR_ray_tracing`）。
 - 已验证闭环：`直接 SPIR-V 1.6 → naga spv-in → msl-out → MSL → metallib → Metal 真机`。
 - **平台适配边界**：跨平台只换两件事 ① 探测 `DeviceCaps` ② 打包/落地（MSL/metallib vs 原生 SPIR-V，Mach-O vs PE）；核心编译逻辑一行不改。
-- 已直出 SPIR-V 的 stage：compute（`gpu fn`）、vertex、fragment；mesh / raygen / hit / miss 暂无直接 SPIR-V 降级（诚实报错）。
+- 已直出 SPIR-V 的 stage：compute（`gpu fn`）、vertex、fragment，以及 `raygen fn`（按 compute 路径降级直出）；mesh / hit / miss 暂无直接 SPIR-V 降级（诚实报错）。
 
 ### 10.2 DeviceCaps（能力决策）
 平台无关的能力结构，由适配层填充：
@@ -176,7 +176,8 @@ CPU 侧 Rust 透传规则**不变**；vooda 侧升级到 0.2，全量支持 3D �
 - `float64: bool`、`subgroup_size: u32`、`max_workgroup_size: u32`、`spirv_extensions: Vec<String>`
 - 编译器据此决定：生成哪些 `OpCapability`/`OpExtension`；光追走硬件还是软件降级。
 
-### 10.3 光追双轨（C 方案）
+### 10.3 光追双轨（C 方案）——【已暂停，2026-12-26 起】
+> 决策更新：光追方向太复杂，**0.2 起暂停光追投入，专注把光栅化渲染做扎实**。已有的 `raygen fn`（compute 降级）和 `trace_sphere` 代码与测试保留可用、不删除，但不再扩展 BVH / 硬件 RT / `trace_ray` / hit / miss。
 | 能力 | 路径 | 说明 |
 |---|---|---|
 | 无 `RayTracingKHR`（HD530） | 软件光追 | `trace_ray` 降级为 compute 里的 BVH 遍历，naga 可处理，本机真机可跑 |
@@ -192,16 +193,83 @@ CPU 侧 Rust 透传规则**不变**；vooda 侧升级到 0.2，全量支持 3D �
   - `render_xform(&verts, &mut pixels, w, h, count, &mvp)` — 带变换矩阵 + 深度测试
   - CPU 侧矩阵 helper：`mat4_perspective(fov, aspect, near, far)` / `mat4_look_at(eye, target, up)` / `mat4_mul(a, b)` / `mat4_translation(x, y, z)`（列主序，深度 0..1 对应 Metal/Vulkan）
 - **深度缓冲**：开启深度测试（LessEqual）与深度写入，用于遮挡判定。
-- **软件光追**：`raygen fn`（无硬件光追时自动降级为 compute 执行）+ 内置 `trace_sphere(ro, rd, cx, cy, cz, r)`（返回命中距离 t，未命中 -1.0）。
+- **软件光追（已验证，但方向暂停）**：`raygen fn`（按 compute 降级执行）+ 内置 `trace_sphere(ro, rd, cx, cy, cz, r)`（返回命中距离 t，未命中 -1.0）。保留现状，不再扩展。
 
-### 10.5 落地顺序（以"能写游戏、流畅渲染"为目标）
+### 10.5 落地顺序（0.2 收尾状态）
 1. 几何计算内置 + `DeviceCaps` + 直接 SPIR-V 生成（✅ 已完成，真机验证）
 2. 光栅化真机闭环（✅ 已完成）
 3. 渲染管线要素：深度缓冲、顶点颜色插值、变换矩阵（✅ 已完成并真机验证）；面剔除/图元类型参数已在 runtime 提供（未单独写断言测试）
-4. 软件光追（✅ `raygen fn` → compute 软件光追 + `trace_sphere`，HD530 真机验证）
-5. 硬件光追（0.2 明确不做，等 Windows 独显）
+4. 软件光追（⚠️ 已做出 `raygen` + `trace_sphere` 原型并真机通过，但 **0.2 起暂停光追方向**，不作为 0.2 交付目标）
+5. 硬件光追（❌ 0.2 明确不做）
 
 ### 10.6 平台现状
-- **当前仅 macOS**（HD530 / UHD617，Metal 3）。核心层跨平台一致，Windows 适配正在为此预留。
-- **测试：27 全过（12 单元 + 15 e2e）**，真机验证：直接 SPIR-V 的 matmul/多规模/几何内置、离屏光栅化、变换矩阵+颜色插值、深度遮挡、`raygen fn` 软件光追。
-- **未实现**：mesh/hit/miss 的直接 SPIR-V 降级、纹理采样、alpha 混合参数暴露、BVH 加速（软件光追当前用解析求交原语 `trace_sphere`）。
+- **当前仅 macOS**（HD530 / UHD617，Metal 3）。核心层跨平台一致，Windows 适配为此预留。
+- **测试：27 全过（12 单元 + 15 e2e）**，真机验证：直接 SPIR-V 的 matmul/多规模/几何内置、离屏光栅化、变换矩阵+颜色插值、深度遮挡（以及保留的光追原型测试）。
+- **0.2 明确不做 / 未实现**：光追（硬件与 BVH 均暂停）、mesh/hit/miss 的直接 SPIR-V 降级、纹理采样、alpha 混合参数暴露、`tile`/`sync()`/原子操作转译。
+
+### 10.7 已实现的语法糖与内置函数清单（供整理成 library）
+
+> 核对依据：`compiler/src/spv.rs`（GPU 端 `eval` / 语法解析）与 `compiler/src/lib.rs`（CPU 侧 `vooda_types` / `infunx_rt` / `expand_render_calls` / `gen_submit_wrapper`）。
+> 标注说明：✅ = 已在真机测试或端到端用例中间接验证；⚠️ = 代码已实现但未写专项断言测试。
+
+#### A. GPU 端内置函数（vooda 着色器体内直接调用，编译进 SPIR-V）
+
+| 类别 | 函数签名 | 语义与说明 | 验证 |
+|---|---|---|---|
+| 线程索引 | `thread_idx() -> u32` | 组内线程序号（`gid.x % 64`） | ✅ |
+| 线程索引 | `block_idx() -> u32` | 工作组编号（`gid.x / 64`） | ✅ |
+| 线程索引 | `block_dim() -> u32` | 工作组大小，固定 `64`（对应 `gpu::WG`） | ✅ |
+| 向量构造 | `vec2(x: f32, y: f32) -> vec2` | 构造二维向量（`OpCompositeConstruct`） | ✅ |
+| 向量构造 | `vec3(x: f32, y: f32, z: f32) -> vec3` | 构造三维向量 | ✅ |
+| 向量构造 | `vec4(x: f32, y: f32, z: f32, w: f32) -> vec4` | 构造四维向量（位置/颜色） | ✅ |
+| 标量数学 | `sqrt(x: f32) -> f32` | 平方根（GLSL.std.450 `Sqrt`） | ⚠️（同指令路径内部已用，未单测 builtin 调用） |
+| 标量数学 | `abs(x: f32) -> f32` | 浮点绝对值（`FAbs`） | ⚠️ 未单测 |
+| 标量数学 | `min(a: f32, b: f32) -> f32` | 最小值（`FMin`） | ⚠️ 未单测 |
+| 标量数学 | `max(a: f32, b: f32) -> f32` | 最大值（`FMax`） | ⚠️ 未单测（`trace_sphere` 内部用 `FMax` 已过） |
+| 几何向量 | `dot(a, b) -> f32` | 点积（SPIR-V 原生 `OpDot`） | ✅ |
+| 几何向量 | `cross(a: vec3, b: vec3) -> vec3` | 叉积（`Cross`） | ⚠️ 未单测 |
+| 几何向量 | `normalize(v) -> 同类型` | 单位化（`Normalize`，标量/向量类型随输入） | ✅ |
+| 几何向量 | `length(v) -> f32` | 向量长度（`Length`） | ✅ |
+| 几何向量 | `distance(a, b) -> f32` | 两点距离（`Distance`） | ✅ |
+| 几何向量 | `reflect(i, n) -> 同类型` | 反射向量（`Reflect`） | ⚠️ 未单测 |
+| 几何向量 | `refract(i, n, eta: f32) -> 同类型` | 折射向量（`Refract`） | ⚠️ 未单测 |
+| 插值 | `mix(a, b, t)` / `lerp(a, b, t)` | 线性插值（`FMix`），**两个名字完全等价（别名）**，library 化时建议统一主推一个 | ⚠️ 未单测 |
+| 矩阵变换 | `transform(mat_buf: &[f32], v: vec4) -> vec4` | 4×4 矩阵乘向量；矩阵来自 16 个 f32 的列主序 storage buffer，编译器展开为标量 FMul/FAdd（跨平台不依赖矩阵扩展） | ✅ |
+| 求交原语（光追遗留） | `trace_sphere(ro: vec3, rd: vec3, cx: f32, cy: f32, cz: f32, r: f32) -> f32` | 射线与球解析求交，返回最近距离 t，未命中返回 `-1.0`。**方向已暂停**，整理 library 时建议归入独立可选模块或暂不纳入核心库 | ✅ |
+
+#### B. GPU 端语法糖（语言结构级，不是函数调用，但属于“写进编译器语法糖”的部分）
+
+| 语法糖 | 写法与限制 | 验证 |
+|---|---|---|
+| 语义内置变量 `vertex_id` | `vertex fn` 中名为 `vertex_id` 的参数自动绑定 SPIR-V `BuiltIn VertexIndex` | ✅ |
+| 顶点属性 / 片元输入参数 | `vertex fn` / `fragment fn` 的非 slice 参数按声明顺序映射为 `@location(0, 1, ...)` 输入（如 `color: vec4`） | ✅ |
+| 元组返回值（顶点插值） | `vertex fn` 写 `-> (vec4, vec4)` 并 `return (pos, color);`：第一个值写入 `BuiltIn Position`，第二个写入 `Location(0)` 供 fragment 插值接收 | ✅ |
+| 数组索引读/写 | `buf[i]` 读取、`buf[i] = expr` 写入、`let v = x.y` 分量访问（仅支持单分量 `.x/.y/.z/.w`，**暂不支持 `.xy` 多分量 swizzle**） | ✅ |
+| 变量声明 | `let x = ...;` 或 `let mut x = ...;`（左侧写 `: f32` 等类型标注会被忽略，类型由表达式推断） | ✅ |
+| 赋值语句 | `x = expr;` 或 `buf[i] = expr;`（**不支持 `+=` / `++` 复合赋值**） | ✅ |
+| 循环糖 `for` | 仅支持 `for i in 0..N { ... }`（起始值固定为 0，N 为表达式） | ✅ |
+| 条件分支 | `if cond { ... } else if cond { ... } else { ... }`（支持多行或单行写法；支持比较符 `< <= > >= == !=`） | ✅ |
+| 类型转换 `as` | `expr as f32` / `expr as u32`（含 `usize` 解析为 u32 底层类型）；整数与浮点字面量混合运算时编译器自动把整数字面量统一为 u32 | ✅ |
+| 算术运算符 | `+ - * / %` 与一元负号 `-x`（浮点 `%` 映射 `OpFMod`；向量支持逐分量加减乘；`&&`/`||` 已分词但未接逻辑运算 lowering，建议 library 化前补或文档禁用） | ✅（基础算术） |
+| 编译期优化糖 | AST 层常量折叠（`1.0 + 2.0 * 3.0` 等纯字面量运算在编译期算完再发 SPIR-V 常量） | ✅ |
+
+#### C. CPU 侧内置函数与提交语法糖（编译器注入到生成的 Rust 代码中）
+
+| 类别 | 函数签名 | 语义与说明 | 验证 |
+|---|---|---|---|
+| 向量值构造 | `vec2(x: f32, y: f32)` / `vec3(x, y, z)` / `vec4(x, y, z, w)` | CPU 侧同名 helper，返回 `[f32; N]`，用于给相机/矩阵参数传值（`vooda_types` 内） | ✅ |
+| 矩阵相乘 | `mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16]` | 列主序 4×4 矩阵乘法 | ✅ |
+| 透视投影 | `mat4_perspective(fovy_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> [f32; 16]` | 列主序透视矩阵，深度范围 **0..1**（匹配 Metal 和 Vulkan，不是 OpenGL 的 -1..1） | ✅ |
+| 相机观察 | `mat4_look_at(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> [f32; 16]` | 右手系观察矩阵（相机朝 -Z 看） | ✅ |
+| 平移矩阵 | `mat4_translation(x: f32, y: f32, z: f32) -> [f32; 16]` | 列主序平移矩阵 | ⚠️（已实现，无独立断言） |
+| 简版渲染调用 | `render(&verts, &mut pixels, w, h, count)` | CPU 语法糖：找到源码里的 vertex+fragment，内嵌编译后 MSL，离屏光栅化到 `bgra8Unorm` 像素缓冲（无矩阵、不开深度测试） | ✅ |
+| 变换渲染调用 | `render_xform(&verts, &mut pixels, w, h, count, &mvp)` | CPU 语法糖：带 4×4 变换矩阵（自动绑定 buffer(1)）+ 开启深度缓冲与深度测试（LessEqual）离屏渲染 | ✅ |
+| GPU 函数同名调用 | 直接写 `my_kernel(&a, &mut b, n)` | 编译器把 `gpu fn` 从 CPU 代码中移除，生成同名提交 wrapper：打包 buffer + 标量 uniform → Metal compute `dispatchThreads`（线程数取第一个 `&mut` 输出 slice 的 `.len()`，workgroup=64）；支持 mode=full 内嵌 metallib 或 infxir/dev 模式内嵌 MSL | ✅ |
+| 底层管线入口 | `infunx_rt::render(vs_msl, fs_msl, verts, out_pixels, mvp: Option<&[f32]>, width, height, vertex_count, depth: bool, prim: i32, cull: i32)` | 进阶参数入口：`depth` 深度开关；`prim`（0=三角形, 1=线, 2=点）；`cull`（0=不剔除, 1=背面, 2=正面）。当前 `render`/`render_xform` 固定 `prim=0, cull=0` | ⚠️（prim/cull 未单测） |
+
+#### D. 类型别名（CPU 侧占位 `vooda_types`，供源码写类型标注用）
+`vec2/3/4`、`ivec2/3/4`、`uvec2/3/4`、`mat3`、`mat4`（`[[f32;4];4]`，注意与矩阵 helper 的 `[f32;16]` 布局不同，library 化时需统一）、`quat`、`triangle`、`ray`、`aabb`、`hit`。
+
+#### E. 尚未实现、不要写进 library 的（避免误导开发者）
+- `spec/README.md` 前文规划但编译器**未实现**的：`trace_ray` / `ray_origin()` / `ray_dir()`、`intersect_ray_triangle` / `intersect_ray_aabb`、`atomic_add`、`tile` / `sync()`、`hit fn` / `miss fn` / `mesh fn` 真执行（非 compute/vertex/fragment stage 目前只生成打印占位字符串的 `submit_pipeline`）。
+- 片段/顶点的 `&mut` 输出 slice 写入（fragment 当前只支持返回 `vec4` 颜色）。

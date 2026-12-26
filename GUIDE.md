@@ -92,7 +92,9 @@ fragment fn fs(color: vec4) -> vec4 {
 }
 ```
 
-### 4.3 软件光追（`raygen fn` + `trace_sphere`，当前已真机实现）
+### 4.3 软件光追原型（`raygen fn` + `trace_sphere`）——【已验证，但光追方向已暂停】
+
+> **注意**：光追方向自 2026-12-26 起暂停，0.2 聚焦光栅化渲染。下面的原型代码保留可用，可作为写 compute 风格代码的参考，但不会再扩展（无 `trace_ray`、无 BVH）。
 HD530 无硬件光追，`raygen fn` 自动降级为 **compute 软件光追**（直接 SPIR-V，跑在真 GPU 上）：
 
 ```rust
@@ -183,9 +185,10 @@ buffer 布局（对齐 naga MSL 输出）：`[[buffer(0..S-1)]]` 为 slice 参�
 | `gpu fn` 计算着色器（含 `thread_idx/block_idx/block_dim`、`for 0..n`、标量参数） | ✅ 本机真 Metal GPU 验证（2×2、8×8 矩阵乘法结果正确） |
 | vooda → 直接 SPIR-V 1.6（无 WGSL 中转）+ parse-back 闭环 | ✅ 验证通过 |
 | SPIR-V → MSL（naga spv-in + msl-out，合法 `[[buffer(N)]]`） | ✅ 验证通过（无 `user(fake0)`） |
-| 向量/矩阵类型、几何数学内置、光栅化/光追着色器 | ⚠️ **语法与规范已定义，编译器可解析并生成对应 GPU IR；但未在本机 GPU 上做光栅化/光追端到端真机验证** |
-| 硬件光线追踪 | ❌ HD530 无 RT 单元、不暴露 `SPV_KHR_ray_tracing`；硬件 RT 路径需在支持 DXR/VK_KHR_ray_tracing 的显卡（如 Windows RTX）上验证 |
-| 软件光追（compute BVH 遍历） | ⚠️ 设计路线，未实现 |
+| 向量类型、几何数学内置（dot/cross/normalize 等）、`transform` 矩阵变换 | ✅ 已真机验证 |
+| 光栅化（vertex/fragment 直出 SPIR-V、离屏渲染、顶点颜色插值、深度遮挡） | ✅ 已真机验证（`triangle.infx` / `xform.infx` / `depth.infx`） |
+| 硬件光线追踪 | ❌ 不做（HD530 无 RT 单元，且光追方向整体暂停） |
+| 软件光追原型（`raygen` → compute + `trace_sphere`） | ✅ 原型已真机验证；⚠️ **方向已暂停，不再扩展**（BVH 遍历未实现） |
 | `tile` / `sync()` / `atomic_add` 的编译器转译 | ⚠️ 语法已定，编译器尚未实现转译 |
 | 模式一单文件（metallib 内嵌） | ✅ 已实现并真机验证（2×2 matmul，删掉 metallib 源文件后仍正确） |
 | infxir 打包/解包（CPU Mach-O + vooda 源码） | ✅ 已实现并测试（容器格式 roundtrip）；目标机侧 vooda 编译器按硬件编译 GPU 段为后续工作 |
