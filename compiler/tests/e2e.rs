@@ -236,3 +236,56 @@ fn main() {
         assert!(stdout.contains("SIZE_OK=true"), "n={} {} {}", n, stdout, stderr);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mode_full_single_file_metallib_embedded() {
+    let dir = tmpdir("mode_full");
+    let infx = fs::read_to_string(sample("matmul.infx")).unwrap();
+    let infx_path = dir.join("matmul.infx");
+    fs::write(&infx_path, &infx).unwrap();
+    let compiler_bin = env!("CARGO_BIN_EXE_infunx-compiler");
+    let metalc = runtime_dir().join("metalc");
+    let t = Command::new(compiler_bin)
+        .arg("--mode=full").arg("--metalc").arg(&metalc)
+        .arg(&infx_path).arg(dir.join("app")).output().unwrap();
+    assert!(t.status.success(), "mode=full: {}", String::from_utf8_lossy(&t.stderr));
+    let rs = fs::read_to_string(dir.join("app.rs")).unwrap();
+    assert!(rs.contains("include_bytes!"), "metallib not embedded");
+    assert!(rs.contains("launch_lib"), "should use launch_lib path");
+    let c = Command::new("rustc")
+        .arg(dir.join("app.rs"))
+        .arg("-L").arg(format!("native={}", runtime_dir().display()))
+        .arg("-o").arg(dir.join("app_bin")).output().unwrap();
+    assert!(c.status.success(), "rustc: {}", String::from_utf8_lossy(&c.stderr));
+    // Delete metallib source to prove the executable is self-contained.
+    fs::remove_file(dir.join("app_matmul.metallib")).ok();
+    let r = Command::new(dir.join("app_bin")).output().unwrap();
+    let stdout = String::from_utf8_lossy(&r.stdout);
+    assert!(stdout.contains("C=[19.0, 22.0, 43.0, 50.0]"), "{}", stdout);
+}
+
+#[test]
+fn mode_infxir_packs_cpu_and_vooda_source() {
+    let dir = tmpdir("mode_infxir");
+    let infx = fs::read_to_string(sample("matmul.infx")).unwrap();
+    let infx_path = dir.join("matmul.infx");
+    fs::write(&infx_path, &infx).unwrap();
+    let fake_cpu = b"\xcf\xfa\xed\xfeFAKE_MACH_O";
+    let cpu_path = dir.join("cpu.bin");
+    fs::write(&cpu_path, fake_cpu).unwrap();
+    let ir_path = dir.join("matmul.infxir");
+    let compiler_bin = env!("CARGO_BIN_EXE_infunx-compiler");
+    let t = Command::new(compiler_bin)
+        .arg("--mode=infxir").arg("--cpu-bin").arg(&cpu_path)
+        .arg(&infx_path).arg(&ir_path).output().unwrap();
+    assert!(t.status.success(), "mode=infxir: {}", String::from_utf8_lossy(&t.stderr));
+    let bytes = fs::read(&ir_path).unwrap();
+    let ir = infunx_compiler::infxir::unpack(&bytes).unwrap();
+    assert_eq!(ir.cpu_bin, fake_cpu);
+    assert_eq!(ir.shaders.len(), 1);
+    assert_eq!(ir.shaders[0].name, "matmul");
+    assert_eq!(ir.shaders[0].stage, infunx_compiler::Stage::Compute);
+    assert!(ir.shaders[0].source.contains("gpu fn matmul"));
+    assert_eq!(ir.meta.get("format").unwrap(), "infxir");
+}

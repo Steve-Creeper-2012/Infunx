@@ -12,6 +12,7 @@
 //! raygen/hit/miss (ray tracing). See spec/README.md.
 
 pub mod gpu;
+pub mod infxir;
 
 /// Submit runtime injected into generated CPU source.
 /// Calls the Metal dylib (compiler/runtime/libinfunx_metal.dylib) via FFI.
@@ -59,7 +60,21 @@ mod infunx_rt {
             grid: u32,
             wg_size: u32,
         );
+        fn infunx_metal_launch_lib(
+            lib_bytes: *const u8,
+            lib_len: usize,
+            kernel_name: *const std::ffi::c_char,
+            bufs: *const *mut u8,
+            lens: *const usize,
+            is_output: *const u8,
+            n_bufs: i32,
+            scalar_bytes: *const u8,
+            scalar_len: usize,
+            grid: u32,
+            wg_size: u32,
+        );
     }
+    /// Launch from MSL source (dev / infxir mode).
     pub fn launch(
         msl: &str,
         kernel_name: &str,
@@ -75,6 +90,28 @@ mod infunx_rt {
         unsafe {
             infunx_metal_launch(
                 msl_c.as_ptr(), name_c.as_ptr(),
+                bufs.as_ptr(), lens.as_ptr(), is_output.as_ptr(),
+                bufs.len() as i32,
+                scalar_bytes.as_ptr(), scalar_bytes.len(),
+                grid as u32, wg_size,
+            );
+        }
+    }
+    /// Launch from precompiled metallib bytes (mode=full single-file artifact).
+    pub fn launch_lib(
+        lib_bytes: &[u8],
+        kernel_name: &str,
+        bufs: &mut [*mut u8],
+        lens: &[usize],
+        is_output: &[u8],
+        scalar_bytes: &[u8],
+        grid: usize,
+        wg_size: u32,
+    ) {
+        let name_c = std::ffi::CString::new(kernel_name).unwrap();
+        unsafe {
+            infunx_metal_launch_lib(
+                lib_bytes.as_ptr(), lib_bytes.len(), name_c.as_ptr(),
                 bufs.as_ptr(), lens.as_ptr(), is_output.as_ptr(),
                 bufs.len() as i32,
                 scalar_bytes.as_ptr(), scalar_bytes.len(),
@@ -149,6 +186,8 @@ pub struct Kernel {
     pub params: Vec<Param>,
     pub ret: String,
     pub body: Vec<String>,
+    /// Original vooda source text of this shader (for infxir packaging).
+    pub raw_source: String,
 }
 
 fn brace_delta(s: &str) -> i32 {
@@ -196,7 +235,8 @@ pub fn parse_kernels(src: &str) -> Result<(Vec<Kernel>, String), String> {
 
     while i < lines.len() {
         if let Some((stage, name, params, ret)) = parse_header(lines[i]) {
-            let mut depth = brace_delta(lines[i]);
+            let header_line = lines[i].to_string();
+            let mut depth = brace_delta(&header_line);
             let mut body = Vec::new();
             i += 1;
             while i < lines.len() && depth > 0 {
@@ -205,7 +245,11 @@ pub fn parse_kernels(src: &str) -> Result<(Vec<Kernel>, String), String> {
                 i += 1;
             }
             if depth != 0 { return Err(format!("{} {}: unterminated body", stage.keyword(), name)); }
-            kernels.push(Kernel { name, stage, params, ret, body });
+            // Full vooda source (signature + body), kept verbatim in infxir.
+            let mut src_lines = vec![header_line];
+            src_lines.extend(body.iter().cloned());
+            let raw_source = src_lines.join("\n");
+            kernels.push(Kernel { name, stage, params, ret, body, raw_source });
         } else {
             rust_lines.push(lines[i].to_string());
             i += 1;
@@ -216,7 +260,7 @@ pub fn parse_kernels(src: &str) -> Result<(Vec<Kernel>, String), String> {
 
 /// Generate a CPU-side submit wrapper: same name/signature as the GPU shader,
 /// but its body submits the real GPU kernel (call site stays passthrough).
-fn gen_submit_wrapper(k: &Kernel) -> Result<String, String> {
+fn gen_submit_wrapper(k: &Kernel, metallib: Option<&str>) -> Result<String, String> {
     let params: Vec<String> = k.params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
     let ret_suffix = if k.ret == "()" { String::new() } else { format!(" -> {}", k.ret) };
     let mut s = String::new();
@@ -227,9 +271,13 @@ fn gen_submit_wrapper(k: &Kernel) -> Result<String, String> {
         Stage::Compute => {
             let out = k.params.iter().find(|p| p.is_output)
                 .ok_or_else(|| format!("gpu fn {}: need an &mut slice output", k.name))?;
-            let msl = gpu::compile_kernel_msl(k)?;
-            let msl_lit = format!("r#\"{}\"#", msl);
-            s.push_str(&format!("    let __msl = {};\n", msl_lit));
+            if let Some(lib_path) = metallib {
+                // Mode=full: embed precompiled metallib bytes into the Mach-O.
+                s.push_str(&format!("    let __lib: &[u8] = include_bytes!(\"{}\");\n", lib_path));
+            } else {
+                let msl = gpu::compile_kernel_msl(k)?;
+                s.push_str(&format!("    let __msl = r#\"{}\"#;\n", msl));
+            }
             s.push_str("    let mut __bufs: Vec<*mut u8> = Vec::new();\n");
             s.push_str("    let mut __lens: Vec<usize> = Vec::new();\n");
             s.push_str("    let mut __is_out: Vec<u8> = Vec::new();\n");
@@ -255,10 +303,17 @@ fn gen_submit_wrapper(k: &Kernel) -> Result<String, String> {
                     }
                 }
             }
-            s.push_str(&format!(
-                "    infunx_rt::launch(__msl, \"{}\", &mut __bufs, &__lens, &__is_out, &__scalar, {}.len(), {});\n",
-                k.name, out.name, gpu::WG
-            ));
+            if metallib.is_some() {
+                s.push_str(&format!(
+                    "    infunx_rt::launch_lib(__lib, \"{}\", &mut __bufs, &__lens, &__is_out, &__scalar, {}.len(), {});\n",
+                    k.name, out.name, gpu::WG
+                ));
+            } else {
+                s.push_str(&format!(
+                    "    infunx_rt::launch(__msl, \"{}\", &mut __bufs, &__lens, &__is_out, &__scalar, {}.len(), {});\n",
+                    k.name, out.name, gpu::WG
+                ));
+            }
         }
         other => {
             s.push_str(&format!("    infunx_rt::submit_pipeline(\"{:?}\", \"{}\");\n", other, k.name));
@@ -273,14 +328,21 @@ fn gen_submit_wrapper(k: &Kernel) -> Result<String, String> {
     Ok(s)
 }
 
-/// Transpile Infunx source into Rust source: Rust passthrough + submit wrappers.
+/// Transpile Infunx source into Rust source: Rust passthrough + submit wrappers
+/// using MSL source (dev / infxir mode).
 pub fn transpile(src: &str) -> Result<String, String> {
+    transpile_with_libs(src, &std::collections::BTreeMap::new())
+}
+
+/// Transpile with per-shader precompiled metallib paths (mode=full).
+/// Keys are shader names; values are paths to .metallib files embedded via include_bytes!.
+pub fn transpile_with_libs(src: &str, libs: &std::collections::BTreeMap<String, String>) -> Result<String, String> {
     let (kernels, rust) = parse_kernels(src)?;
     let mut out = String::new();
     out.push_str(RT);
     out.push('\n');
     for k in &kernels {
-        out.push_str(&gen_submit_wrapper(k)?);
+        out.push_str(&gen_submit_wrapper(k, libs.get(&k.name).map(|s| s.as_str()))?);
     }
     out.push_str(&rust);
     out.push('\n');

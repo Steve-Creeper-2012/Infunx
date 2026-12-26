@@ -107,6 +107,25 @@ miss fn on_miss() -> vec4 { vec4(0.0, 0.0, 0.0, 1.0) }
 
 ---
 
+## 4.5 两种编译模式
+
+```bash
+# 模式一：全编译进单文件（CPU 原生码 + GPU metallib 内嵌，零现场编译）
+./target/release/infunx-compiler --mode=full --metalc runtime/metalc ../tests/matmul.infx /tmp/app
+rustc /tmp/app.rs -L native="$(pwd)/runtime" -o /tmp/app
+/tmp/app        # 单个可执行文件，删掉 .metallib 后仍可运行
+
+# 模式二：只编 CPU 侧，GPU 保留 vooda 源码，打包成 infxir
+rustc /tmp/app.rs -L native="$(pwd)/runtime" -o /tmp/app   # 先得到 CPU 原生码
+./target/release/infunx-compiler --mode=infxir --cpu-bin /tmp/app ../tests/matmul.infx /tmp/app.infxir
+# /tmp/app.infxir = manifest + CPU Mach-O + vooda 源码段，交给目标机按硬件编译
+
+# 额外：导出 WGSL / SPIR-V 1.6 / MSL 供验证
+./target/release/infunx-compiler --dump-ir ../tests/matmul.infx /tmp/out.rs
+```
+
+infxir 容器格式见 `README.md` §2；打包/解包实现在 `compiler/src/infxir.rs`。
+
 ## 5. CPU 提交 wrapper 如何工作
 
 编译器为每个 GPU 函数生成一个同名的 Rust 函数（签名不变，调用点原样透传）：
@@ -132,7 +151,9 @@ buffer 布局（对齐 naga MSL 输出）：`[[buffer(0..S-1)]]` 为 slice 参�
 | 硬件光线追踪 | ❌ HD530 无 RT 单元、不暴露 `SPV_KHR_ray_tracing`；硬件 RT 路径需在支持 DXR/VK_KHR_ray_tracing 的显卡（如 Windows RTX）上验证 |
 | 软件光追（compute BVH 遍历） | ⚠️ 设计路线，未实现 |
 | `tile` / `sync()` / `atomic_add` 的编译器转译 | ⚠️ 语法已定，编译器尚未实现转译 |
-| infx 字节码分发格式（CPU 预编译 + vooda IR） | ⚠️ 架构已定（`README.md`），未实现；当前为单机直出 |
+| 模式一单文件（metallib 内嵌） | ✅ 已实现并真机验证（2×2 matmul，删掉 metallib 源文件后仍正确） |
+| infxir 打包/解包（CPU Mach-O + vooda 源码） | ✅ 已实现并测试（容器格式 roundtrip）；目标机侧 vooda 编译器按硬件编译 GPU 段为后续工作 |
+| Earth 定制的 L1 dylib/inline 绑定 | ⚠️ 属 Earth 定制层，非通用语言；当前 runtime 用固定 dylib 路径，正式分发由开发者决定 |
 
 **性能备注**：当前 runtime 每次提交都重建 device + 编译 MSL + 建 pipeline，首次调用约 229ms 冷启动，非纯 kernel 时间。缓存 pipeline 是后续优化项。
 

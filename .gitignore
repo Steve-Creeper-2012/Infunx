@@ -1,5 +1,8 @@
 compiler/target/
 compiler/runtime/*.dylib
+compiler/runtime/metalc
+*.metallib
 *.spv
 *.wgsl
 *.metal
+.DS_Store

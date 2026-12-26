@@ -1,23 +1,29 @@
 # Infunx Metal runtime
 
-Runs a compiled vooda kernel (MSL) on the real Metal GPU, exposing a C ABI
-that the generated Rust program calls via FFI. One execution flow spans
-CPU -> GPU -> CPU (pseudo single-source heterogeneous).
+Runs a compiled vooda kernel on the real Metal GPU, exposing a C ABI that the
+generated Rust program calls via FFI. One execution flow spans CPU -> GPU -> CPU
+(pseudo single-source heterogeneous).
 
 ## Build
 
 ```bash
-./build.sh    # produces libinfunx_metal.dylib with absolute install_name
+./build.sh    # produces libinfunx_metal.dylib (absolute install_name) + metalc
 ```
 
-## Compile & run a generated Infunx program
+## Components
 
-```bash
-cd ../compiler && cargo build
-./target/debug/infunx-compiler --gpu ../examples/matmul.infx /tmp/matmul.rs
-rustc /tmp/matmul.rs -L native="$(pwd)/../runtime" -o /tmp/matmul
-/tmp/matmul
-```
+| File | Role |
+|---|---|
+| `metal_rt.swift` -> `libinfunx_metal.dylib` | C ABI: `infunx_metal_launch` (MSL source), `infunx_metal_launch_lib` (precompiled metallib bytes), `infunx_metal_compile` |
+| `metalc.swift` -> `metalc` | Offline MSL -> metallib compiler (uses `serializeToURL:error:`, no `xcrun metal` needed) |
+
+## Modes
+
+- **full** (`--mode=full --metalc runtime/metalc`): `metalc` precompiles MSL to
+  metallib, embedded in the binary via `include_bytes!`; runtime `makeLibrary(data:)`
+  loads it with zero on-device MSL compilation. Single self-contained file.
+- **dev / infxir** (default transpile): MSL source embedded, compiled at launch
+  via `makeLibrary(source:)`.
 
 ## Buffer layout (matches naga MSL output)
 
@@ -27,6 +33,7 @@ rustc /tmp/matmul.rs -L native="$(pwd)/../runtime" -o /tmp/matmul
 
 ## Current limitations
 
-- Pipeline (device + MSL compile + compute pipeline state) is rebuilt every submit;
-  caching it is the next optimization (kernel launch latency).
+- Compute pipeline state is rebuilt every submit (metallib avoids MSL recompile,
+  but pipeline state caching is still a future optimization).
 - All buffers allocated per submit with `.storageModeShared`; output copied back via memcpy.
+- Metal only; no graphics / ray tracing pipeline submission yet.

@@ -24,14 +24,21 @@
 
 它是人类可读、可编辑的输入，不是编译产物。
 
-### 2. infx 字节码（infx bytecode，`.infxbc`）
-**面向分发**的中间包，按「什么会变」切分：
-- **CPU 侧**：已预编译成宿主原生机器码（同一 OS + CPU 架构的群体内不变，省掉目标机的 rustc）。
-- **GPU 侧**：保留**高层语义的 vooda IR**（**不是 SPIR-V**）。必须为高层 IR，因为「有硬件光追走硬件 / 没有降级软件」是结构性分支，SPIR-V 的 capability/extension 已定死、做不到这种降级。
+### 2. infxir（infx 中间表达，`.infxir`）
+**面向分发**的混合编译后代码，按「什么会变」切分：
+- **CPU 侧**：已预编译成宿主原生机器码（同一 OS + CPU 架构内不变，省掉目标机的 rustc）。
+- **GPU 侧**：保留 **vooda 源码**（不是 SPIR-V，也不是 IR）。目标机本就要带 vooda 编译器，保留源码才能按本机显卡做结构性降级（有硬件光追走硬件 / 没有走软件 BVH）；未来可更进一步直接输出 GPU 机器码，跳过多级编译。
 
-目标机拿到 infx 字节码后，按本机显卡的 capability/extension 把 vooda IR 现场编译成 SPIR-V / MSL，并按 `(硬件ID, 特性集)` 缓存。目标机需带一个轻量 `vooda IR → SPIR-V/MSL` 编译器（JIT 角色）。
+容器格式：`magic "INFXIR\0\0" + version + manifest(JSON) + CPU 原生段 + 各 gpu fn 的 vooda 源码段`。目标机按本机 capability/extension 编译 GPU 源码，并按 `(硬件ID, 特性集)` 缓存。
 
-> **实现状态**：infx 字节码的分发格式是**既定架构设计，当前尚未实现**。现阶段编译器直接在单机上产出「CPU 原生可执行 + GPU IR」用于本机验证（见 `GUIDE.md` 的测试环境说明）。
+### 编译模式
+| 模式 | 产物 | 说明 |
+|---|---|---|
+| `--mode=full` | 单个 Mach-O 可执行文件 | CPU 编译成原生码 + GPU 经 `metalc` 离线编成 metallib 内嵌；运行时 `makeLibrary(data:)` 直接加载，**零现场编译、单文件自包含** |
+| `--mode=infxir` | `.infxir` 容器 | 只编 CPU 侧，GPU 保留 vooda 源码，交给目标机按硬件编译 |
+
+### 动态链接（Earth 定制，非语言层）
+「L1 大函数 dylib / 小函数 inline」是 infunx 针对 **Earth 环境**的定制化，**不属于通用语言层**。函数内嵌还是 dylib、dylib 放在哪，由开发者/打包方决定，编译器不强制。当前运行环境仅 macOS（Earth 环境）。
 
 ### 3. 完整机器码（complete machine code）
 可在目标硬件上**直接执行、无需再编译**的最终产物 = CPU 原生机器码 + 针对具体 GPU 编译出的 GPU 机器码（如 SPIR-V 经 Vulkan 驱动编译的 SASS/RDNA 码，或 MSL 经 Metal 编译的 AIR/GPU 码）。
@@ -44,9 +51,11 @@
 ### 关系总览
 
 ```
-.infx 源码 ──编译器──> infx 字节码 ──目标机按硬件编译──> 完整机器码
-                    (CPU原生码 + vooda IR)              (CPU机器码 + GPU机器码)
-                         ↑ 面向分发                          ↑ 绑定具体硬件
+.infx 源码 ──mode=full ────────────────────────> 单文件完整机器码 (CPU+GPU)
+   │                                              (Mach-O + 内嵌 metallib)
+   └─mode=infxir─> infxir ──目标机按硬件编译──> 完整机器码
+                 (CPU原生码 + vooda 源码)          (CPU机器码 + GPU机器码)
+                      ↑ 面向分发                       ↑ 绑定具体硬件
 ```
 
 ## 许可
