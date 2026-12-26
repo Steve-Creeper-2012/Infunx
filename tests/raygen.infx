@@ -1,0 +1,32 @@
+// raygen fn on HD530: lowered to compute software ray tracing (no hardware RT).
+// trace_sphere(ro, rd, cx, cy, cz, r) -> t (or -1).
+raygen fn rg(out: &mut [f32], w: usize, h: usize) {
+    let idx = block_idx() * block_dim() + thread_idx();
+    if idx < w * h {
+        let px = idx % w;
+        let py = idx / w;
+        let ux = (px as f32 + 0.5) / (w as f32) * 2.0 - 1.0;
+        let uy = 1.0 - (py as f32 + 0.5) / (h as f32) * 2.0;
+        let ro = vec3(0.0, 0.0, 3.0);
+        let rd = normalize(vec3(ux * 0.5, uy * 0.5, -1.0));
+        let t = trace_sphere(ro, rd, 0.0, 0.0, 0.0, 1.0);
+        if t > 0.0 {
+            let p = ro + rd * t;
+            let n = normalize(p);
+            out[idx] = n.y * 0.5 + 0.5;
+        } else {
+            out[idx] = 0.0;
+        }
+    }
+}
+fn main() {
+    let w = 16usize; let h = 16usize;
+    let mut out = vec![0.0f32; w * h];
+    rg(&mut out, w, h);
+    let center = out[8 * w + 8];
+    let corner = out[0];
+    println!("RAYGEN center={} corner={}", center, corner);
+    assert!(center > 0.2 && center < 0.8, "center should hit sphere and be bright");
+    assert_eq!(corner, 0.0, "corner should miss");
+    println!("RAYGEN SOFTWARE RT OK");
+}

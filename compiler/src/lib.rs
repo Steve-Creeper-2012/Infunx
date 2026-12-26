@@ -41,6 +41,49 @@ mod vooda_types {
     pub fn vec2(x: f32, y: f32) -> vec2 { [x, y] }
     pub fn vec3(x: f32, y: f32, z: f32) -> vec3 { [x, y, z] }
     pub fn vec4(x: f32, y: f32, z: f32, w: f32) -> vec4 { [x, y, z, w] }
+    // Column-major 4x4 matrices (m[col*4 + row]) matching GPU `transform`.
+    pub fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+        let mut out = [0.0f32; 16];
+        for c in 0..4 {
+            for r in 0..4 {
+                out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+            }
+        }
+        out
+    }
+    /// Perspective projection (depth 0..1, matches Metal / Vulkan).
+    pub fn mat4_perspective(fovy_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> [f32; 16] {
+        let f = 1.0f32 / (fovy_rad * 0.5).tan();
+        let mut m = [0.0f32; 16];
+        m[0] = f / aspect;
+        m[5] = f;
+        m[10] = z_far / (z_near - z_far);
+        m[11] = -1.0;
+        m[14] = (z_near * z_far) / (z_near - z_far);
+        m
+    }
+    /// Look-at view matrix (right-handed, camera looks along -Z).
+    pub fn mat4_look_at(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> [f32; 16] {
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let norm = |v: [f32; 3]| { let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(); [v[0] / l, v[1] / l, v[2] / l] };
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let f = norm(sub(center, eye));
+        let s = norm(cross(f, up));
+        let u = cross(s, f);
+        let mut m = [0.0f32; 16];
+        m[0] = s[0]; m[4] = s[1]; m[8] = s[2]; m[12] = -dot(s, eye);
+        m[1] = u[0]; m[5] = u[1]; m[9] = u[2]; m[13] = -dot(u, eye);
+        m[2] = -f[0]; m[6] = -f[1]; m[10] = -f[2]; m[14] = dot(f, eye);
+        m[15] = 1.0;
+        m
+    }
+    pub fn mat4_translation(x: f32, y: f32, z: f32) -> [f32; 16] {
+        let mut m = [0.0f32; 16];
+        m[0] = 1.0; m[5] = 1.0; m[10] = 1.0; m[15] = 1.0;
+        m[12] = x; m[13] = y; m[14] = z;
+        m
+    }
 }
 use vooda_types::*;
 // ---- end geometry placeholders ----
@@ -128,25 +171,37 @@ mod infunx_rt {
             fs_msl: *const std::ffi::c_char,
             verts: *const u8,
             vert_bytes: usize,
+            mvp: *const u8,
+            mvp_bytes: usize,
             out_pixels: *mut u8,
             width: i32,
             height: i32,
             vertex_count: i32,
+            depth_enabled: i32,
+            prim_type: i32,
+            cull_mode: i32,
         );
     }
-    /// Offscreen rasterization: vertex + fragment MSL -> render pipeline -> pixels.
+    /// Offscreen rasterization with pipeline options.
     pub fn render(
         vs_msl: &str, fs_msl: &str,
         verts: &[f32], out_pixels: &mut [u8],
-        width: i32, height: i32, vertex_count: i32,
+        mvp: Option<&[f32]>, width: i32, height: i32, vertex_count: i32,
+        depth: bool, prim: i32, cull: i32,
     ) {
         let vs = std::ffi::CString::new(vs_msl).unwrap();
         let fs = std::ffi::CString::new(fs_msl).unwrap();
+        let (mp, mb) = match mvp {
+            Some(m) => (m.as_ptr() as *const u8, m.len() * std::mem::size_of::<f32>()),
+            None => (std::ptr::null(), 0),
+        };
         unsafe {
             infunx_metal_render(
                 vs.as_ptr(), fs.as_ptr(),
                 verts.as_ptr() as *const u8, verts.len() * std::mem::size_of::<f32>(),
+                mp, mb,
                 out_pixels.as_mut_ptr(), width, height, vertex_count,
+                if depth { 1 } else { 0 }, prim, cull,
             );
         }
     }
@@ -296,9 +351,9 @@ fn gen_submit_wrapper(k: &Kernel, metallib: Option<&str>) -> Result<String, Stri
     s.push_str(&format!("fn {}({}){} {{\n", k.name, params.join(", "), ret_suffix));
 
     match k.stage {
-        Stage::Compute => {
+        Stage::Compute | Stage::RayGen => {
             let out = k.params.iter().find(|p| p.is_output)
-                .ok_or_else(|| format!("gpu fn {}: need an &mut slice output", k.name))?;
+                .ok_or_else(|| format!("{} {}: need an &mut slice output", k.stage.keyword(), k.name))?;
             if let Some(lib_path) = metallib {
                 // Mode=full: embed precompiled metallib bytes into the Mach-O.
                 s.push_str(&format!("    let __lib: &[u8] = include_bytes!(\"{}\");\n", lib_path));
@@ -366,7 +421,7 @@ pub fn transpile(src: &str) -> Result<String, String> {
 /// offscreen rasterization submission, embedding vertex/fragment MSL produced
 /// via the SPIR-V hub from the source's `vertex fn` / `fragment fn`.
 fn expand_render_calls(rust: &str, kernels: &[Kernel]) -> Result<String, String> {
-    if !rust.contains("render(") { return Ok(rust.to_string()); }
+    if !rust.contains("render(") && !rust.contains("render_xform(") { return Ok(rust.to_string()); }
     let vs = kernels.iter().find(|k| k.stage == Stage::Vertex)
         .ok_or("render(): no vertex fn defined")?;
     let fs = kernels.iter().find(|k| k.stage == Stage::Fragment)
@@ -374,22 +429,35 @@ fn expand_render_calls(rust: &str, kernels: &[Kernel]) -> Result<String, String>
     let vs_msl = gpu::compile_kernel_msl(vs)?;
     let fs_msl = gpu::compile_kernel_msl(fs)?;
 
+    // Also add fullscreen-quad / depth-enabled variant when only render_xform is used.
     let mut out = String::new();
     for line in rust.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("render(") && trimmed.ends_with(';') {
+        let kind = if trimmed.starts_with("render_xform(") { Some(2) }
+                   else if trimmed.starts_with("render(") { Some(1) } else { None };
+        if let Some(k) = kind {
+            if !trimmed.ends_with(';') { return Err("render call must end with ';'".into()); }
             let indent = &line[..line.len() - trimmed.len()];
-            let inner = &trimmed["render(".len()..trimmed.len() - 2]; // strip trailing ");"
+            let prefix = if k == 2 { "render_xform(" } else { "render(" };
+            let inner = &trimmed[prefix.len()..trimmed.len() - 2]; // strip trailing ");"
             let args: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-            if args.len() != 5 {
-                return Err(format!("render() expects 5 args (verts, out_pixels, w, h, vertex_count), got {}", args.len()));
+            let expected = if k == 2 { 6 } else { 5 };
+            if args.len() != expected {
+                return Err(format!("{} expects {} args, got {}", prefix.trim_end_matches('('), expected, args.len()));
             }
             out.push_str(&format!("{}let __vs_msl = r#\"{}\"#;\n", indent, vs_msl));
             out.push_str(&format!("{}let __fs_msl = r#\"{}\"#;\n", indent, fs_msl));
-            out.push_str(&format!(
-                "{}infunx_rt::render(__vs_msl, __fs_msl, {}, {}, {}, {}, {});\n",
-                indent, args[0], args[1], args[2], args[3], args[4]
-            ));
+            if k == 2 {
+                out.push_str(&format!(
+                    "{}infunx_rt::render(__vs_msl, __fs_msl, {}, {}, Some({}), {}, {}, {}, true, 0, 0);\n",
+                    indent, args[0], args[1], args[5], args[2], args[3], args[4]
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{}infunx_rt::render(__vs_msl, __fs_msl, {}, {}, None, {}, {}, {}, false, 0, 0);\n",
+                    indent, args[0], args[1], args[2], args[3], args[4]
+                ));
+            }
         } else {
             out.push_str(line);
             out.push('\n');
@@ -459,7 +527,7 @@ gpu fn c(o: &mut [f32]) { o[0] = 1.0; }
 vertex fn v(vertex_id: u32) -> vec4 { return vec4(0.0, 0.0, 0.0, 1.0); }
 fragment fn f(color: vec4) -> vec4 { return color; }
 mesh fn m() {}
-raygen fn r() {}
+raygen fn r(o: &mut [f32]) { o[0]=1.0; }
 hit fn h() {}
 miss fn s() {}
 fn main() {}

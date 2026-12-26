@@ -10,10 +10,7 @@ fragment fn fs(color: vec4) -> vec4 {
     return color;
 }
 
-raygen fn rg() {
-    let r = ray(ray_origin(), ray_dir());
-    let h = trace_ray(r, scene);
-}
+// raygen fn is implemented as a real software ray tracer; see tests/raygen.infx.
 
 hit fn on_hit(hit: hit) -> vec4 {
     return vec4(1.0, 0.0, 0.0, 1.0);

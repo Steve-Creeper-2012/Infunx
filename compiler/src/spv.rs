@@ -24,6 +24,7 @@ enum Expr {
     Var(String),
     Index(Box<Expr>, Box<Expr>),
     Member(Box<Expr>, String),
+    Cast(Box<Expr>, ValTy),
     Call(String, Vec<Expr>),
     Bin(String, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
@@ -33,9 +34,9 @@ enum Expr {
 enum Stmt {
     Let { name: String, expr: Expr, #[allow(dead_code)] mutable: bool },
     Assign { target: String, index: Option<Expr>, expr: Expr },
-    If { cond: Expr, body: Vec<Stmt> },
+    If { cond: Expr, body: Vec<Stmt>, else_body: Vec<Stmt> },
     For { var: String, end: Expr, body: Vec<Stmt> },
-    Return(Expr),
+    Return(Vec<Expr>),
 }
 
 fn tokenize(s: &str) -> Vec<String> {
@@ -112,7 +113,13 @@ impl P {
     }
     fn unary(&mut self) -> Result<Expr, String> {
         if self.eat("-") { return Ok(Expr::Neg(Box::new(self.unary()?))); }
-        self.postfix()
+        let mut e = self.postfix()?;
+        while self.eat("as") {
+            let t = self.next().ok_or("expected type after as")?;
+            let ty = match t.as_str() { "f32" | "f64" => ValTy::F32, "u32" | "usize" | "i32" => ValTy::U32, _ => return Err(format!("bad cast type {}", t)) };
+            e = Expr::Cast(Box::new(e), ty);
+        }
+        Ok(e)
     }
     fn postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.primary()?;
@@ -123,7 +130,20 @@ impl P {
                 e = Expr::Index(Box::new(e), Box::new(idx));
             } else if self.eat(".") {
                 let f = self.next().ok_or("expected member name")?;
-                e = Expr::Member(Box::new(e), f);
+                if self.eat("(") {
+                    let mut args = Vec::new();
+                    while self.peek() != Some(")") {
+                        args.push(self.expr()?);
+                        if !self.eat(",") { break; }
+                    }
+                    if !self.eat(")") { return Err("expected ) in method call".into()); }
+                    // base becomes first arg
+                    let mut all = vec![e.clone()];
+                    all.extend(args);
+                    e = Expr::Call(f, all);
+                } else {
+                    e = Expr::Member(Box::new(e), f);
+                }
             } else { break; }
         }
         Ok(e)
@@ -169,7 +189,65 @@ fn parse_expr(s: &str) -> Result<Expr, String> {
 
 fn strip_suffix<'a>(s: &'a str, suf: &str) -> &'a str { s.strip_suffix(suf).unwrap_or(s) }
 
-fn parse_stmts(lines: &[String]) -> Result<Vec<Stmt>, String> {
+/// Parse a return expression: either one expression or a tuple .
+fn parse_return_exprs(s: &str) -> Result<Vec<Expr>, String> {
+    let t = s.trim();
+    if t.starts_with('(') && t.ends_with(')') {
+        let inner = &t[1..t.len() - 1];
+        // split top-level commas
+        let mut parts = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        for (i, c) in inner.char_indices() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                ',' if depth == 0 => { parts.push(inner[start..i].trim().to_string()); start = i + 1; }
+                _ => {}
+            }
+        }
+        parts.push(inner[start..].trim().to_string());
+        if parts.len() > 1 {
+            let mut out = Vec::new();
+            for p in parts { out.push(parse_expr(&p)?); }
+            return Ok(out);
+        }
+    }
+    Ok(vec![parse_expr(t)?])
+}
+
+/// Split lines so each holds at most one top-level statement.
+fn normalize_lines(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in lines {
+        let replaced = l.replace("} else {", "}\nelse {");
+        for part in replaced.split('\n') {
+            let mut cur = String::new();
+            let mut pdepth = 0i32; // (), []
+            let mut bdepth = 0i32; // {}, {} blocks on same line stay intact
+            for c in part.chars() {
+                match c {
+                    '(' | '[' => pdepth += 1,
+                    ')' | ']' => pdepth -= 1,
+                    '{' => bdepth += 1,
+                    '}' => bdepth -= 1,
+                    _ => {}
+                }
+                cur.push(c);
+                if c == ';' && pdepth == 0 && bdepth == 0 {
+                    if !cur.trim().is_empty() { out.push(cur.trim().to_string()); }
+                    cur.clear();
+                }
+            }
+            let tail = cur.trim();
+            if !tail.is_empty() { out.push(tail.to_string()); }
+        }
+    }
+    out
+}
+
+fn parse_stmts(raw_lines: &[String]) -> Result<Vec<Stmt>, String> {
+    let lines = normalize_lines(raw_lines);
     let mut stmts = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -187,34 +265,64 @@ fn parse_stmts(lines: &[String]) -> Result<Vec<Stmt>, String> {
             i += 1; continue;
         }
         if raw.starts_with("if ") {
-            // Single-line form: `if cond { body }`
+            let mut then_body: Vec<Stmt> = Vec::new();
+            let mut cond_s = String::new();
+            let mut next_i = i + 1;
+            let mut matched = false;
             if let Some(brace) = raw.find('{') {
-                if raw.trim_end().ends_with('}') && raw[brace + 1..].trim_end().trim_end_matches('}').find('{').is_none() {
-                    let cond_s = raw[3..brace].trim();
+                if raw.ends_with('{') {
+                    cond_s = raw[3..raw.len() - 1].trim().to_string();
+                    let (body, nx) = collect_block(&lines, i)?;
+                    then_body = parse_stmts(&body)?;
+                    next_i = nx;
+                    matched = true;
+                } else if raw.trim_end().ends_with('}') {
+                    cond_s = raw[3..brace].trim().to_string();
                     let inner = &raw[brace + 1..raw.trim_end().len() - 1];
-                    stmts.push(Stmt::If { cond: parse_expr(cond_s)?, body: parse_stmts(&[inner.trim().to_string()])? });
-                    i += 1; continue;
+                    then_body = parse_stmts(&[inner.trim().to_string()])?;
+                    next_i = i + 1;
+                    matched = true;
                 }
             }
-            // Multi-line form.
-            if raw.ends_with('{') {
-                let cond_s = raw[3..raw.len() - 1].trim();
-                let (body, next) = collect_block(lines, i)?;
-                stmts.push(Stmt::If { cond: parse_expr(cond_s)?, body: parse_stmts(&body)? });
-                i = next; continue;
+            if !matched { i += 1; continue; }
+            let mut else_body: Vec<Stmt> = Vec::new();
+            if next_i < lines.len() {
+                let nx = lines[next_i].trim();
+                if nx == "else {" {
+                    let (eb, nn) = collect_block(&lines, next_i)?;
+                    else_body = parse_stmts(&eb)?;
+                    next_i = nn;
+                } else if nx.starts_with("else {") && nx.trim_end().ends_with('}') {
+                    let inner = &nx["else {".len()..nx.trim_end().len() - 1];
+                    else_body = parse_stmts(&[inner.trim().to_string()])?;
+                    next_i += 1;
+                } else if nx.starts_with("else if ") {
+                    // nested if inside else branch
+                    let inner_if = nx[5..].to_string();
+                    let mut sub = vec![inner_if];
+                    if nx.ends_with('{') {
+                        let (eb, nn) = collect_block(&lines, next_i)?;
+                        sub.extend(eb);
+                        next_i = nn;
+                    } else { next_i += 1; }
+                    else_body = parse_stmts(&sub)?;
+                }
             }
+            stmts.push(Stmt::If { cond: parse_expr(&cond_s)?, body: then_body, else_body });
+            i = next_i; continue;
         }
         if raw.starts_with("for ") && raw.contains(" in 0..") && raw.ends_with('{') {
             let rest = raw[4..raw.len() - 1].trim();
             let inp = rest.find(" in 0..").ok_or("bad for")?;
             let var = rest[..inp].trim().to_string();
             let end_s = rest[inp + 7..].trim();
-            let (body, next) = collect_block(lines, i)?;
+            let (body, next) = collect_block(&lines, i)?;
             stmts.push(Stmt::For { var, end: parse_expr(end_s)?, body: parse_stmts(&body)? });
             i = next; continue;
         }
         if raw.starts_with("return ") {
-            stmts.push(Stmt::Return(parse_expr(raw[7..].trim().trim_end_matches(';'))?));
+            let s = raw[7..].trim().trim_end_matches(';');
+            stmts.push(Stmt::Return(parse_return_exprs(s)?));
             i += 1; continue;
         }
         if let Some(eq) = raw.find('=') {
@@ -277,7 +385,7 @@ struct Builder {
     std450: u32,
     syms: std::collections::BTreeMap<String, Var>,
     const_f32: std::collections::BTreeMap<u32, f32>,
-    out_var: Option<u32>, // pointer id of the shader output variable (vertex/fragment)
+    out_vars: Vec<u32>, // pointer ids of shader output variables (vertex: position[, color]; fragment: location 0)
 }
 
 impl Builder {
@@ -286,7 +394,7 @@ impl Builder {
             header: Vec::new(), ann: Vec::new(), types: Vec::new(), funcs: Vec::new(),
             next_id: 1, block: Vec::new(), t_void: 0, t_float: 0, t_uint: 0, t_bool: 0,
             t_vec: [0; 5], std450: 0, syms: Default::default(),
-            const_f32: Default::default(), out_var: None,
+            const_f32: Default::default(), out_vars: Vec::new(),
         };
         Self::emit_word(&mut b.header, Op::Capability, &[Capability::Shader as u32]);
         b.std450 = b.id();
@@ -382,6 +490,12 @@ impl Builder {
                 Ok((id, t))
             }
             Expr::Bin(op, l, r) => {
+                // Constant folding at AST level (safe: no instructions emitted).
+                if let (Expr::Lit(a), Expr::Lit(b)) = (l.as_ref(), r.as_ref()) {
+                    let v = match op.as_str() { "+" => a + b, "-" => a - b, "*" => a * b, "/" => a / b, "%" => a % b, _ => f32::NAN };
+                    if !v.is_nan() { return Ok((self.const_f32(v), ValTy::F32)); }
+                }
+                // Neg(Lit) folding
                 let a = self.eval(l)?; let b = self.eval(r)?;
                 // Unify u32 op int-literal (e.g. vertex_id * 3) -> both u32.
                 let (a, b) = if a.1 == ValTy::U32 && b.1 == ValTy::F32 {
@@ -425,6 +539,13 @@ impl Builder {
                 let val = self.inst(Op::Load, Some(self.t_float), &[elem_ptr]);
                 Ok((val, ValTy::F32))
             }
+            Expr::Cast(inner, ty) => {
+                let (v, from) = self.eval(inner)?;
+                if from == *ty { return Ok((v, *ty)); }
+                let id = if *ty == ValTy::F32 { self.inst(Op::ConvertUToF, Some(self.t_float), &[v]) }
+                         else { self.inst(Op::ConvertFToU, Some(self.t_uint), &[v]) };
+                Ok((id, *ty))
+            }
             Expr::Member(base, field) => {
                 let (b, _) = self.eval(base)?;
                 let idx = match field.as_str() {
@@ -435,6 +556,8 @@ impl Builder {
                 Ok((id, ValTy::F32))
             }
             Expr::Call(name, args) => {
+                if name == "transform" { return self.eval_transform(args); }
+                if name == "trace_sphere" { return self.eval_trace_sphere(args); }
                 let mut vals = Vec::new();
                 for a in args { vals.push(self.eval(a)?); }
                 match name.as_str() {
@@ -451,6 +574,10 @@ impl Builder {
                         let id = self.inst(Op::CompositeConstruct, Some(self.ty_id(ty)), &ids);
                         Ok((id, ty))
                     }
+                    "sqrt" => Ok((self.ext(GlslStd450Op::Sqrt, ValTy::F32, &[vals[0].0]), ValTy::F32)),
+                    "abs" => Ok((self.ext(GlslStd450Op::FAbs, ValTy::F32, &[vals[0].0]), ValTy::F32)),
+                    "min" => Ok((self.ext(GlslStd450Op::FMin, ValTy::F32, &[vals[0].0, vals[1].0]), ValTy::F32)),
+                    "max" => Ok((self.ext(GlslStd450Op::FMax, ValTy::F32, &[vals[0].0, vals[1].0]), ValTy::F32)),
                     "dot" => Ok((self.inst(Op::Dot, Some(self.t_float), &[vals[0].0, vals[1].0]), ValTy::F32)),
                     "cross" => Ok((self.ext(GlslStd450Op::Cross, ValTy::Vec3, &[vals[0].0, vals[1].0]), ValTy::Vec3)),
                     "normalize" => Ok((self.ext(GlslStd450Op::Normalize, vals[0].1, &[vals[0].0]), vals[0].1)),
@@ -463,6 +590,75 @@ impl Builder {
                 }
             }
         }
+    }
+    /// `transform(mat4_buffer, vec4)` -> 4x4 matrix-vector product (column-major).
+    /// The matrix comes from a 16-float storage buffer (cross-platform, no matrix ops).
+    /// `trace_sphere(ro: vec3, rd: vec3, cx, cy, cz, r)` -> hit distance t, or -1.0 if missed.
+    fn eval_trace_sphere(&mut self, args: &[Expr]) -> Result<(u32, ValTy), String> {
+        if args.len() != 6 { return Err("trace_sphere expects (ro, rd, cx, cy, cz, r)".into()); }
+        let (rov, _) = self.eval(&args[0])?;
+        let (rdv, _) = self.eval(&args[1])?;
+        let cx = self.eval(&args[2])?.0; let cy = self.eval(&args[3])?.0; let cz = self.eval(&args[4])?.0;
+        let r = self.eval(&args[5])?.0;
+        // c = vec3(cx, cy, cz)
+        let cv = self.inst(Op::CompositeConstruct, Some(self.t_vec[3]), &[cx, cy, cz]);
+        // oc = ro - c (vector subtract)
+        let oc = self.inst(Op::FSub, Some(self.t_vec[3]), &[rov, cv]);
+        // b = dot(oc, rd)
+        let b = self.inst(Op::Dot, Some(self.t_float), &[oc, rdv]);
+        // cterm = dot(oc, oc) - r*r
+        let doc = self.inst(Op::Dot, Some(self.t_float), &[oc, oc]);
+        let rr = self.inst(Op::FMul, Some(self.t_float), &[r, r]);
+        let cterm = self.inst(Op::FSub, Some(self.t_float), &[doc, rr]);
+        // disc = b*b - cterm
+        let bb = self.inst(Op::FMul, Some(self.t_float), &[b, b]);
+        let disc = self.inst(Op::FSub, Some(self.t_float), &[bb, cterm]);
+        // t = -b - sqrt(max(disc, 0))
+        let zero_f = self.const_f32(0.0);
+        let disc_pos = self.ext(GlslStd450Op::FMax, ValTy::F32, &[disc, zero_f]);
+        let sq = self.ext(GlslStd450Op::Sqrt, ValTy::F32, &[disc_pos]);
+        let nb = self.inst(Op::FNegate, Some(self.t_float), &[b]);
+        let t = self.inst(Op::FSub, Some(self.t_float), &[nb, sq]);
+        // select(disc > 0, t, -1.0)
+        let cond = self.inst(Op::FOrdGreaterThan, Some(self.t_bool), &[disc, zero_f]);
+        let minus_one = self.const_f32(-1.0);
+        let sel = self.inst(Op::Select, Some(self.t_float), &[cond, t, minus_one]);
+        Ok((sel, ValTy::F32))
+    }
+    fn eval_transform(&mut self, args: &[Expr]) -> Result<(u32, ValTy), String> {
+        if args.len() != 2 { return Err("transform(mat, vec) needs 2 args".into()); }
+        let mname = match &args[0] {
+            Expr::Var(n) => n.clone(),
+            _ => return Err("transform: first arg must be a buffer name".into()),
+        };
+        let mvar = self.syms.get(&mname).cloned().ok_or("unknown matrix buffer")?;
+        let (pv, pty) = self.eval(&args[1])?;
+        if pty != ValTy::Vec4 { return Err("transform: second arg must be vec4".into()); }
+        let px = self.inst(Op::CompositeExtract, Some(self.t_float), &[pv, 0]);
+        let py = self.inst(Op::CompositeExtract, Some(self.t_float), &[pv, 1]);
+        let pz = self.inst(Op::CompositeExtract, Some(self.t_float), &[pv, 2]);
+        let pw = self.inst(Op::CompositeExtract, Some(self.t_float), &[pv, 3]);
+        let zero = self.const_u32(0);
+        let epty = self.ptr_type(StorageClass::StorageBuffer, self.t_float);
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            let idx = self.const_u32(i as u32);
+            let p = self.inst(Op::AccessChain, Some(epty), &[mvar.ptr, zero, idx]);
+            m[i] = self.inst(Op::Load, Some(self.t_float), &[p]);
+        }
+        // column-major: out[r] = m[r]*px + m[4+r]*py + m[8+r]*pz + m[12+r]*pw
+        let mut out = [0u32; 4];
+        for r in 0..4 {
+            let a = self.inst(Op::FMul, Some(self.t_float), &[m[r], px]);
+            let b = self.inst(Op::FMul, Some(self.t_float), &[m[4 + r], py]);
+            let c = self.inst(Op::FMul, Some(self.t_float), &[m[8 + r], pz]);
+            let d = self.inst(Op::FMul, Some(self.t_float), &[m[12 + r], pw]);
+            let ab = self.inst(Op::FAdd, Some(self.t_float), &[a, b]);
+            let cd = self.inst(Op::FAdd, Some(self.t_float), &[c, d]);
+            out[r] = self.inst(Op::FAdd, Some(self.t_float), &[ab, cd]);
+        }
+        let v = self.inst(Op::CompositeConstruct, Some(self.t_vec[4]), &out);
+        Ok((v, ValTy::Vec4))
     }
     fn lower_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
         for s in stmts {
@@ -481,17 +677,17 @@ impl Builder {
                         let bidx = if ity == ValTy::U32 { bidx }
                             else if let Expr::Lit(v) = idx { self.const_u32(*v as u32) }
                             else { return Err("index must be integer".into()); };
-                        let var = self.syms.get(target).cloned().ok_or("unknown target")?;
+                        let var = self.syms.get(target).cloned().ok_or_else(|| format!("unknown target: {}", target))?;
                         let zero = self.const_u32(0);
                         let epty = self.ptr_type(StorageClass::StorageBuffer, self.t_float);
                         let elem_ptr = self.inst(Op::AccessChain, Some(epty), &[var.ptr, zero, bidx]);
                         Self::emit_word(&mut self.block, Op::Store, &[elem_ptr, v]);
                     } else {
-                        let var = self.syms.get(target).cloned().ok_or("unknown target")?;
+                        let var = self.syms.get(target).cloned().ok_or_else(|| format!("unknown target: {}", target))?;
                         self.store(&var, v);
                     }
                 }
-                Stmt::If { cond, body } => {
+                Stmt::If { cond, body, else_body } => {
                     let (c, cty) = self.eval(cond)?;
                     // cond is bool when it came from a comparison; otherwise compare != 0.
                     let cond_bool = if cty == ValTy::Bool { c } else if cty == ValTy::U32 {
@@ -501,12 +697,16 @@ impl Builder {
                         let zero = self.const_f32(0.0);
                         self.inst(Op::FOrdNotEqual, Some(self.t_bool), &[c, zero])
                     };
-                    let then_lbl = self.id(); let merge_lbl = self.id();
+                    let then_lbl = self.id(); let merge_lbl = self.id(); let else_lbl = self.id();
                     Self::emit_word(&mut self.block, Op::SelectionMerge, &[merge_lbl, 0]);
-                    Self::emit_word(&mut self.block, Op::BranchConditional, &[cond_bool, then_lbl, merge_lbl]);
+                    Self::emit_word(&mut self.block, Op::BranchConditional, &[cond_bool, then_lbl, else_lbl]);
                     let seg = self.seg(); self.funcs.extend(seg);
                     Self::emit_word(&mut self.funcs, Op::Label, &[then_lbl]);
                     self.lower_stmts(body)?;
+                    Self::emit_word(&mut self.block, Op::Branch, &[merge_lbl]);
+                    let seg = self.seg(); self.funcs.extend(seg);
+                    Self::emit_word(&mut self.funcs, Op::Label, &[else_lbl]);
+                    if !else_body.is_empty() { self.lower_stmts(else_body)?; }
                     Self::emit_word(&mut self.block, Op::Branch, &[merge_lbl]);
                     let seg = self.seg(); self.funcs.extend(seg);
                     Self::emit_word(&mut self.funcs, Op::Label, &[merge_lbl]);
@@ -542,14 +742,18 @@ impl Builder {
                     let seg = self.seg(); self.funcs.extend(seg);
                     Self::emit_word(&mut self.funcs, Op::Label, &[merge]);
                 }
-                Stmt::Return(e) => {
-                    let (v, _) = self.eval(e)?;
-                    if let Some(ptr) = self.out_var {
-                        // vertex/fragment: store result into the Output variable, then return.
-                        Self::emit_word(&mut self.block, Op::Store, &[ptr, v]);
-                        Self::emit_word(&mut self.block, Op::Return, &[]);
-                    } else {
+                Stmt::Return(exprs) => {
+                    if self.out_vars.is_empty() {
+                        let (v, _) = self.eval(&exprs[0])?;
                         Self::emit_word(&mut self.block, Op::ReturnValue, &[v]);
+                    } else {
+                        for (i, e) in exprs.iter().enumerate() {
+                            let (v, _) = self.eval(e)?;
+                            if let Some(&ptr) = self.out_vars.get(i) {
+                                Self::emit_word(&mut self.block, Op::Store, &[ptr, v]);
+                            }
+                        }
+                        Self::emit_word(&mut self.block, Op::Return, &[]);
                     }
                     let seg = self.seg(); self.funcs.extend(seg);
                 }
@@ -568,7 +772,7 @@ fn string_words(s: &str) -> Vec<u32> {
 
 /// Compile a vooda kernel directly into SPIR-V 1.6 words.
 pub fn compile(k: &Kernel) -> Result<Vec<u32>, String> {
-    if !matches!(k.stage, Stage::Compute | Stage::Vertex | Stage::Fragment) {
+    if !matches!(k.stage, Stage::Compute | Stage::RayGen | Stage::Vertex | Stage::Fragment) {
         return Err(format!("{} '{}': no direct SPIR-V lowering yet", k.stage.keyword(), k.name));
     }
     let mut b = Builder::new();
@@ -596,7 +800,7 @@ pub fn compile(k: &Kernel) -> Result<Vec<u32>, String> {
         }
     }
     // Uniform struct of u32 scalar params (compute).
-    if k.stage == Stage::Compute && !scalar_names.is_empty() {
+    if matches!(k.stage, Stage::Compute | Stage::RayGen) && !scalar_names.is_empty() {
         let members: Vec<u32> = vec![b.t_uint; scalar_names.len()];
         let st = b.type_simple(Op::TypeStruct, &members);
         b.decorate(st, Decoration::Block, &[]);
@@ -617,7 +821,7 @@ pub fn compile(k: &Kernel) -> Result<Vec<u32>, String> {
     // Builtin inputs / outputs.
     let mut entry_params: Vec<u32> = Vec::new();
     match k.stage {
-        Stage::Compute => {
+        Stage::Compute | Stage::RayGen => {
             let gid_ty = b.type_simple(Op::TypeVector, &[b.t_uint, 3]);
             let ptr = b.ptr_type(StorageClass::Input, gid_ty);
             let vid = b.id();
@@ -654,8 +858,17 @@ pub fn compile(k: &Kernel) -> Result<Vec<u32>, String> {
             let out_id = b.id();
             Builder::emit_word(&mut b.types, Op::Variable, &[out_ptr, out_id, StorageClass::Output as u32]);
             b.decorate(out_id, Decoration::BuiltIn, &[BuiltIn::Position as u32]);
-            b.out_var = Some(out_id);
+            b.out_vars.push(out_id);
             entry_params.push(out_id);
+            // Tuple return `(vec4, vec4)` -> second output is a @location(0) color varying.
+            if k.ret.contains(',') {
+                let col_ptr = b.ptr_type(StorageClass::Output, b.t_vec[4]);
+                let col_id = b.id();
+                Builder::emit_word(&mut b.types, Op::Variable, &[col_ptr, col_id, StorageClass::Output as u32]);
+                b.decorate(col_id, Decoration::Location, &[0]);
+                b.out_vars.push(col_id);
+                entry_params.push(col_id);
+            }
         }
         Stage::Fragment => {
             // Non-slice params (e.g. color: vec4) become @location inputs.
@@ -679,20 +892,20 @@ pub fn compile(k: &Kernel) -> Result<Vec<u32>, String> {
             let out_id = b.id();
             Builder::emit_word(&mut b.types, Op::Variable, &[out_ptr, out_id, StorageClass::Output as u32]);
             b.decorate(out_id, Decoration::Location, &[0]);
-            b.out_var = Some(out_id);
+            b.out_vars.push(out_id);
             entry_params.push(out_id);
         }
         _ => unreachable!(),
     }
     let exec = match k.stage {
-        Stage::Compute => ExecutionModel::GLCompute,
+        Stage::Compute | Stage::RayGen => ExecutionModel::GLCompute,
         Stage::Vertex => ExecutionModel::Vertex,
         Stage::Fragment => ExecutionModel::Fragment,
         _ => unreachable!(),
     };
     let mut ep_ops = vec![exec as u32, entry_id]; ep_ops.extend(string_words(&k.name)); ep_ops.extend_from_slice(&entry_params);
     Builder::emit_word(&mut b.header, Op::EntryPoint, &ep_ops);
-    if k.stage == Stage::Compute {
+    if matches!(k.stage, Stage::Compute | Stage::RayGen) {
         Builder::emit_word(&mut b.header, Op::ExecutionMode, &[entry_id, ExecutionMode::LocalSize as u32, 64, 1, 1]);
     }
 
@@ -704,7 +917,7 @@ pub fn compile(k: &Kernel) -> Result<Vec<u32>, String> {
     let seg = b.seg(); b.funcs.extend(seg);
 
     // Compute thread id locals from builtins.
-    if k.stage == Stage::Compute {
+    if matches!(k.stage, Stage::Compute | Stage::RayGen) {
         // gid.x / 64 -> bid, gid.x % 64 -> tid, bdim = 64
         let gid_var = b.syms.get("__gid").unwrap().clone();
         let gid = b.load(&gid_var);
@@ -743,8 +956,6 @@ pub fn compile(k: &Kernel) -> Result<Vec<u32>, String> {
     out.extend_from_slice(&b.ann);
     out.extend_from_slice(&b.types);
     out.extend_from_slice(&b.funcs);
-    // Optimization pass: constant folding on float arithmetic (SPIR-V level).
-    optimize(&mut out);
     Ok(out)
 }
 
@@ -759,52 +970,6 @@ fn last_instruction_op(words: &[u32]) -> u32 {
         i += wc;
     }
     last
-}
-
-/// Optimization pass: fold `OpFAdd`/`OpFMul`/`OpFSub` on two float constants
-/// into a single `OpConstant` (5-word instruction -> 4-word constant, so the
-/// word stream is rebuilt). Operates on the SPIR-V word stream itself, proving
-/// the compiler owns a real optimization stage (extensible to DCE / CSE / peephole).
-fn optimize(words: &mut Vec<u32>) {
-    let mut consts: std::collections::BTreeMap<u32, f32> = std::collections::BTreeMap::new();
-    let mut float_ty = 0u32;
-    {
-        let mut i = 5;
-        while i < words.len() {
-            let wc = (words[i] >> 16) as usize; let op = words[i] & 0xffff;
-            if wc == 0 || i + wc > words.len() { break; }
-            if op == Op::TypeFloat as u32 && wc == 3 { float_ty = words[i + 1]; }
-            if op == Op::Constant as u32 && wc == 4 && words[i + 1] == float_ty {
-                consts.insert(words[i + 2], f32::from_bits(words[i + 3]));
-            }
-            i += wc;
-        }
-    }
-    if float_ty == 0 { return; }
-    let mut out: Vec<u32> = Vec::with_capacity(words.len());
-    out.extend_from_slice(&words[..5]);
-    let mut i = 5;
-    while i < words.len() {
-        let wc = (words[i] >> 16) as usize; let op = words[i] & 0xffff;
-        if wc == 0 || i + wc > words.len() { break; }
-        let is_foldable = wc == 5 && matches!(op, x if x == Op::FAdd as u32 || x == Op::FMul as u32 || x == Op::FSub as u32);
-        if is_foldable {
-            if let (Some(a), Some(b)) = (consts.get(&words[i + 3]).copied(), consts.get(&words[i + 4]).copied()) {
-                let v = if op == Op::FAdd as u32 { a + b } else if op == Op::FMul as u32 { a * b } else { a - b };
-                let rid = words[i + 2];
-                out.push((4 << 16) | Op::Constant as u32);
-                out.push(float_ty);
-                out.push(rid);
-                out.push(v.to_bits());
-                consts.insert(rid, v);
-                i += 5;
-                continue;
-            }
-        }
-        out.extend_from_slice(&words[i..i + wc]);
-        i += wc;
-    }
-    *words = out;
 }
 
 #[cfg(test)]

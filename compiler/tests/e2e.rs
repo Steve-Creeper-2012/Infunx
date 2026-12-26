@@ -181,15 +181,13 @@ fn render_stages_gpu_ir_generated() {
 fn all_shader_stages_parse_without_rust_leak() {
     let src = r#"
 mesh fn m() {}
-raygen fn rg() {}
 hit fn h() {}
 miss fn s() {}
-fn main() { m(); rg(); h(); s(); println!("OK"); }
+fn main() { m(); h(); s(); println!("OK"); }
 "#;
     let (stdout, _) = compile_and_run(src, "stages");
     assert!(stdout.contains("OK"));
     assert!(stdout.contains("Mesh pipeline"), "{}", stdout);
-    assert!(stdout.contains("RayGen pipeline"), "{}", stdout);
 }
 
 #[test]
@@ -342,4 +340,33 @@ fn main() {
 "#;
     let (stdout, stderr) = compile_and_run(src, "geom");
     assert!(stdout.contains("GEOM=3.527864"), "{} {}", stdout, stderr);
+}
+
+/// Compile an .infx sample file from tests/ and run it on the GPU.
+fn run_sample(name: &str) -> String {
+    let infx = fs::read_to_string(sample(name)).unwrap();
+    let (stdout, stderr) = compile_and_run(&infx, name);
+    assert!(stdout.contains("OK"), "{} failed:\n{}\n{}", name, stdout, stderr);
+    stdout
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn vooda02_transform_matrix_and_color_varying() {
+    let out = run_sample("xform.infx");
+    assert!(out.contains("XFORM TRIANGLE OK"), "{}", out);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn vooda02_depth_test_occlusion() {
+    let out = run_sample("depth.infx");
+    assert!(out.contains("DEPTH TEST OK"), "{}", out);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn vooda02_raygen_software_raytracing() {
+    let out = run_sample("raygen.infx");
+    assert!(out.contains("RAYGEN SOFTWARE RT OK"), "{}", out);
 }

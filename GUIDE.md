@@ -92,18 +92,54 @@ fragment fn fs(color: vec4) -> vec4 {
 }
 ```
 
-### 4.3 光线追踪着色器
+### 4.3 软件光追（`raygen fn` + `trace_sphere`，当前已真机实现）
+HD530 无硬件光追，`raygen fn` 自动降级为 **compute 软件光追**（直接 SPIR-V，跑在真 GPU 上）：
+
 ```rust
-raygen fn rg(pixel: uvec2) {
-    let r = ray(ray_origin(), ray_dir());
-    let h = trace_ray(r, scene);
-    // 命中走 hit fn，未命中走 miss fn
+raygen fn rg(out: &mut [f32], w: usize, h: usize) {
+    let idx = block_idx() * block_dim() + thread_idx();
+    if idx < w * h {
+        let px = idx % w;
+        let py = idx / w;
+        let ux = (px as f32 + 0.5) / (w as f32) * 2.0 - 1.0;
+        let uy = 1.0 - (py as f32 + 0.5) / (h as f32) * 2.0;
+        let ro = vec3(0.0, 0.0, 3.0);
+        let rd = normalize(vec3(ux * 0.5, uy * 0.5, -1.0));
+        let t = trace_sphere(ro, rd, 0.0, 0.0, 0.0, 1.0); // 返回距离 t，未命中 -1
+        if t > 0.0 {
+            let n = normalize(ro + rd * t);
+            out[idx] = n.y * 0.5 + 0.5;
+        } else { out[idx] = 0.0; }
+    }
 }
-hit fn on_hit(hit: hit) -> vec4 { ... }
-miss fn on_miss() -> vec4 { vec4(0.0, 0.0, 0.0, 1.0) }
 ```
 
-> 内置语义变量、几何原语、内置函数库完整清单见 `spec/README.md` §3/§4/§6。
+### 4.4 光栅化实战：变换矩阵 + 顶点颜色 + 深度测试
+
+```rust
+vertex fn vs(vertex_id: u32, verts: &[f32], mvp: &[f32]) -> (vec4, vec4) {
+    let i = vertex_id * 6;
+    let p = vec4(verts[i], verts[i + 1], verts[i + 2], 1.0);
+    return (transform(mvp, p), vec4(verts[i + 3], verts[i + 4], verts[i + 5], 1.0));
+}
+fragment fn fs(color: vec4) -> vec4 { return color; }
+
+fn main() {
+    // 顶点布局 x,y,z,r,g,b
+    let verts = vec![-0.5f32, -0.5, -2.0, 1.0, 0.0, 0.0, 0.5, -0.5, -2.0, 0.0, 1.0, 0.0, 0.0, 0.5, -2.0, 0.0, 0.0, 1.0];
+    let proj = mat4_perspective(1.0472, 1.0, 0.1, 100.0);
+    let view = mat4_look_at(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0));
+    let mvp = mat4_mul(&proj, &view);
+    let mut pixels = vec![0u8; 64 * 64 * 4];
+    render_xform(&verts, &mut pixels, 64, 64, 3, &mvp);
+}
+```
+
+- `transform(mvp, p)`：在 GPU 上做 4×4 矩阵乘向量（矩阵为列主序 16 个 f32 的 storage buffer）。
+- `render_xform(...)`：带矩阵变换 + 深度测试的离屏渲染（像素为 BGRA）。
+- `render(&verts, &mut pixels, w, h, count)`：无矩阵变换的简版（不启用深度测试）。
+
+> 完整语法规范见 `spec/README.md` §10；真机测试样例在 `tests/`（`triangle.infx` / `xform.infx` / `depth.infx` / `raygen.infx`）。
 
 ---
 

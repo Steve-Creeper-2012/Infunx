@@ -74,7 +74,7 @@ pub fn compile_kernel_msl(k: &Kernel) -> Result<String, String> {
             binding += 1;
         }
     }
-    let scalar_binding = if k.stage == Stage::Compute && k.params.iter().any(|p| !p.is_slice) {
+    let scalar_binding = if matches!(k.stage, Stage::Compute | Stage::RayGen) && k.params.iter().any(|p| !p.is_slice) {
         Some(binding)
     } else { None };
     // Any stage with a storage buffer uses a runtime-sized array -> needs sizes buffer.
@@ -131,8 +131,8 @@ fragment fn fs(color: vec4) -> vec4 {
     }
 
     #[test]
-    fn raygen_reports_no_direct_spirv_lowering() {
-        let src = "raygen fn rg() {}\n";
+    fn mesh_reports_no_direct_spirv_lowering() {
+        let src = "mesh fn m() {}\n";
         let (ks, _) = parse_kernels(src).unwrap();
         assert!(compile_kernel(&ks[0]).is_err());
     }

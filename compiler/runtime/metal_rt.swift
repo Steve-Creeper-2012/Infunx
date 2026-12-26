@@ -157,18 +157,27 @@ public func infunx_metal_compile(
     return 1
 }
 
-/// Offscreen rasterization: vertex + fragment MSL -> render pipeline -> draw triangle
-/// -> read back BGRA pixels into `outPixels`.
+/// Offscreen rasterization with full render-pipeline state:
+///   - optional 4x4 column-major transform matrix (bound at buffer(1) when present)
+///   - depth buffer + depth test (optional)
+///   - primitive type: 0 = triangle, 1 = line, 2 = point
+///   - cull mode: 0 = none, 1 = back, 2 = front
+/// Output: BGRA8 pixels read back into `outPixels`.
 @_cdecl("infunx_metal_render")
 public func infunx_metal_render(
     _ vsMsl: UnsafePointer<CChar>,
     _ fsMsl: UnsafePointer<CChar>,
     _ verts: UnsafeRawPointer,
     _ vertBytes: Int,
+    _ mvp: UnsafeRawPointer?,
+    _ mvpBytes: Int,
     _ outPixels: UnsafeMutableRawPointer,
     _ width: Int32,
     _ height: Int32,
-    _ vertexCount: Int32
+    _ vertexCount: Int32,
+    _ depthEnabled: Int32,
+    _ primType: Int32,
+    _ cullMode: Int32
 ) {
     guard let dev = MTLCreateSystemDefaultDevice() else {
         fputs("[infunx] no Metal device\n", stderr); return
@@ -180,10 +189,12 @@ public func infunx_metal_render(
     } catch {
         fputs("[infunx] render MSL compile error: \(error)\n", stderr); return
     }
+    let useDepth = depthEnabled != 0
     let desc = MTLRenderPipelineDescriptor()
     desc.vertexFunction = vsLib.makeFunction(name: "vs") ?? vsLib.makeFunction(name: "vs_")
     desc.fragmentFunction = fsLib.makeFunction(name: "fs") ?? fsLib.makeFunction(name: "fs_")
     desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+    if useDepth { desc.depthAttachmentPixelFormat = .depth32Float }
     let pipe: MTLRenderPipelineState
     do { pipe = try dev.makeRenderPipelineState(descriptor: desc) }
     catch { fputs("[infunx] render pipeline error: \(error)\n", stderr); return }
@@ -191,23 +202,52 @@ public func infunx_metal_render(
     let w = Int(width), h = Int(height)
     let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
     texDesc.usage = [.renderTarget, .shaderRead]
+    texDesc.storageMode = .shared
     let tex = dev.makeTexture(descriptor: texDesc)!
     let vertBuf = dev.makeBuffer(bytes: verts, length: max(vertBytes, 4), options: .storageModeShared)!
-    let sizesBuf = dev.makeBuffer(length: 16, options: .storageModeShared)!
+    let sizesBuf = dev.makeBuffer(length: 64, options: .storageModeShared)!
 
     let pass = MTLRenderPassDescriptor()
     pass.colorAttachments[0].texture = tex
     pass.colorAttachments[0].loadAction = .clear
     pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
     pass.colorAttachments[0].storeAction = .store
+    if useDepth {
+        let dDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: w, height: h, mipmapped: false)
+        dDesc.usage = [.renderTarget]
+        dDesc.storageMode = .private
+        let depthTex = dev.makeTexture(descriptor: dDesc)!
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1.0
+    }
+
+    let dsDesc = MTLDepthStencilDescriptor()
+    dsDesc.depthCompareFunction = .lessEqual
+    dsDesc.isDepthWriteEnabled = useDepth
+    let dsState = dev.makeDepthStencilState(descriptor: dsDesc)!
 
     let q = dev.makeCommandQueue()!
     let cmd = q.makeCommandBuffer()!
     let enc = cmd.makeRenderCommandEncoder(descriptor: pass)!
     enc.setRenderPipelineState(pipe)
+    if useDepth { enc.setDepthStencilState(dsState) }
     enc.setVertexBuffer(vertBuf, offset: 0, index: 0)
-    enc.setVertexBuffer(sizesBuf, offset: 0, index: 1)
-    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Int(vertexCount))
+    var nextIdx = 1
+    if let mvp = mvp, mvpBytes > 0 {
+        let mvpBuf = dev.makeBuffer(bytes: mvp, length: mvpBytes, options: .storageModeShared)!
+        enc.setVertexBuffer(mvpBuf, offset: 0, index: 1)
+        nextIdx = 2
+    }
+    enc.setVertexBuffer(sizesBuf, offset: 0, index: nextIdx)
+    switch cullMode {
+    case 1: enc.setCullMode(.back)
+    case 2: enc.setCullMode(.front)
+    default: enc.setCullMode(.none)
+    }
+    let prim: MTLPrimitiveType = primType == 1 ? .line : (primType == 2 ? .point : .triangle)
+    enc.drawPrimitives(type: prim, vertexStart: 0, vertexCount: Int(vertexCount))
     enc.endEncoding()
     cmd.commit()
     cmd.waitUntilCompleted()

@@ -1,0 +1,38 @@
+vertex fn vs(vertex_id: u32, verts: &[f32], mvp: &[f32]) -> (vec4, vec4) {
+    let i = vertex_id * 6;
+    let p = vec4(verts[i], verts[i + 1], verts[i + 2], 1.0);
+    let r = verts[i + 3];
+    let g = verts[i + 4];
+    let b = verts[i + 5];
+    return (transform(mvp, p), vec4(r, g, b, 1.0));
+}
+fragment fn fs(color: vec4) -> vec4 {
+    return color;
+}
+fn main() {
+    // Vertex layout: x, y, z, r, g, b (6 floats per vertex).
+    // First triangle: NEAR small triangle at z=-1.5 (red), drawn first.
+    // Second triangle: FAR big triangle at z=-3.0 (blue), drawn second.
+    let mut verts: Vec<f32> = Vec::new();
+    // near red triangle (covers center)
+    verts.extend_from_slice(&[-0.2, -0.2, -1.5, 1.0, 0.0, 0.0]);
+    verts.extend_from_slice(&[ 0.2, -0.2, -1.5, 1.0, 0.0, 0.0]);
+    verts.extend_from_slice(&[ 0.0,  0.3, -1.5, 1.0, 0.0, 0.0]);
+    // far blue big triangle (also covers center)
+    verts.extend_from_slice(&[-0.9, -0.9, -3.0, 0.0, 0.0, 1.0]);
+    verts.extend_from_slice(&[ 0.9, -0.9, -3.0, 0.0, 0.0, 1.0]);
+    verts.extend_from_slice(&[ 0.0,  0.9, -3.0, 0.0, 0.0, 1.0]);
+    let proj = mat4_perspective(1.0472, 1.0, 0.1, 100.0);
+    let view = mat4_look_at(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0));
+    let mvp = mat4_mul(&proj, &view);
+    let w = 16i32;
+    let h = 16i32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    render_xform(&verts, &mut pixels, w, h, 6, &mvp);
+    let c = ((8 * w + 8) * 4) as usize;
+    println!("CENTER={:?}", &pixels[c..c + 4]);
+    // Near red must win over far blue drawn later (depth test works).
+    assert_eq!(pixels[c + 2], 255, "near red should win");
+    assert_eq!(pixels[c], 0, "far blue should be occluded");
+    println!("DEPTH TEST OK");
+}

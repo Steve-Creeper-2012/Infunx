@@ -1,0 +1,23 @@
+vertex fn vs(vertex_id: u32, verts: &[f32], mvp: &[f32]) -> (vec4, vec4) {
+    let i = vertex_id * 3;
+    let p = vec4(verts[i], verts[i + 1], verts[i + 2], 1.0);
+    return (transform(mvp, p), vec4(1.0, 0.0, 0.0, 1.0));
+}
+fragment fn fs(color: vec4) -> vec4 {
+    return color;
+}
+fn main() {
+    // Triangle on plane z = -2 (in front of camera), perspective projected.
+    let verts = vec![-0.5f32, -0.5, -2.0, 0.5, -0.5, -2.0, 0.0, 0.5, -2.0];
+    let proj = mat4_perspective(1.0472, 1.0, 0.1, 100.0);
+    let view = mat4_look_at(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0));
+    let mvp = mat4_mul(&proj, &view);
+    let w = 16i32;
+    let h = 16i32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    render_xform(&verts, &mut pixels, w, h, 3, &mvp);
+    let c = ((8 * w + 8) * 4) as usize;
+    println!("CENTER={:?}", &pixels[c..c + 4]);
+    assert_eq!(pixels[c + 2], 255);
+    println!("XFORM TRIANGLE OK");
+}
