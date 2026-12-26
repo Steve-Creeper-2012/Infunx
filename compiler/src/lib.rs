@@ -1,124 +1,289 @@
-//! Infunx transpiler v0.1.
+//! Infunx compiler v0.1+render — pseudo single-source heterogeneous.
 //!
-//! Proves the pipeline: Infunx source -> Rust source (CPU backend) -> rustc -> runnable.
-//! Scope: `gpu fn` declarations, `for x in slice` loops, built-in calls, plain Rust passthrough.
-//! SPIR-V backend interface is reserved but not yet codegen'd.
+//! Model (steve 2026-12-20 / 12-26):
+//!   - CPU side = Rust segments pass through verbatim; a same-named submit wrapper
+//!     is generated for each GPU shader so call sites stay unchanged.
+//!   - GPU side = shader compiled DIRECTLY to GPU IR (WGSL -> SPIR-V 1.6 / MSL).
+//!     No Rust downgrade, no software grid simulation.
+//!   - One execution flow spans CPU and GPU: CPU calls wrapper -> submit shader ->
+//!     CPU suspends -> GPU runs -> CPU resumes.
+//!
+//! Shader stages: gpu fn (compute), vertex/fragment/mesh (rasterization),
+//! raygen/hit/miss (ray tracing). See spec/README.md.
 
-/// Built-in function implementations injected into generated Rust.
-/// v0.1 subset: sum, max, gaussian_blur, matmul, fft.
-const RUNTIME: &str = r#"
-// ---- injected vooda built-in runtime (CPU backend) ----
-fn sum(s: &[f32]) -> f32 { s.iter().copied().sum() }
-fn max(s: &[f32]) -> f32 { s.iter().copied().fold(f32::NEG_INFINITY, f32::max) }
+pub mod gpu;
 
-fn gaussian_blur(s: &[f32], sigma: f32) -> Vec<f32> {
-    if s.is_empty() { return Vec::new(); }
-    let r = (sigma * 3.0).ceil() as isize;
-    let mut kernel = Vec::new();
-    let mut total = 0.0f32;
-    for i in -r..=r {
-        let w = (-(i as f32 * i as f32) / (2.0 * sigma * sigma)).exp();
-        kernel.push(w); total += w;
-    }
-    for w in kernel.iter_mut() { *w /= total; }
-    (0..s.len()).map(|c| {
-        let mut acc = 0.0f32;
-        for (k, &w) in kernel.iter().enumerate() {
-            let idx = c as isize + k as isize - r;
-            if idx >= 0 && idx < s.len() as isize { acc += s[idx as usize] * w; }
-        }
-        acc
-    }).collect()
+/// Submit runtime injected into generated CPU source.
+/// Calls the Metal dylib (compiler/runtime/libinfunx_metal.dylib) via FFI.
+const RT: &str = r#"
+// ---- infunx CPU-side geometry type placeholders (real compute is on GPU) ----
+#[allow(non_camel_case_types, non_snake_case, dead_code)]
+mod vooda_types {
+    pub type vec2 = [f32; 2];
+    pub type vec3 = [f32; 3];
+    pub type vec4 = [f32; 4];
+    pub type ivec2 = [i32; 2];
+    pub type ivec3 = [i32; 3];
+    pub type ivec4 = [i32; 4];
+    pub type uvec2 = [u32; 2];
+    pub type uvec3 = [u32; 3];
+    pub type uvec4 = [u32; 4];
+    pub type mat3 = [[f32; 3]; 3];
+    pub type mat4 = [[f32; 4]; 4];
+    pub type quat = [f32; 4];
+    pub type triangle = [vec3; 3];
+    pub type ray = (vec3, vec3);
+    pub type aabb = (vec3, vec3);
+    pub type hit = (f32, vec3);
+    pub fn vec2(x: f32, y: f32) -> vec2 { [x, y] }
+    pub fn vec3(x: f32, y: f32, z: f32) -> vec3 { [x, y, z] }
+    pub fn vec4(x: f32, y: f32, z: f32, w: f32) -> vec4 { [x, y, z, w] }
 }
+use vooda_types::*;
+// ---- end geometry placeholders ----
 
-fn matmul(a: &[f32], b: &[f32], n: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; n * n];
-    for i in 0..n {
-        for k in 0..n {
-            let av = a[i * n + k];
-            for j in 0..n { out[i * n + j] += av * b[k * n + j]; }
+// ---- infunx submit runtime (Metal backend) ----
+#[allow(dead_code)]
+mod infunx_rt {
+    #[link(name = "infunx_metal", kind = "dylib")]
+    extern "C" {
+        fn infunx_metal_launch(
+            msl: *const std::ffi::c_char,
+            kernel_name: *const std::ffi::c_char,
+            bufs: *const *mut u8,
+            lens: *const usize,
+            is_output: *const u8,
+            n_bufs: i32,
+            scalar_bytes: *const u8,
+            scalar_len: usize,
+            grid: u32,
+            wg_size: u32,
+        );
+    }
+    pub fn launch(
+        msl: &str,
+        kernel_name: &str,
+        bufs: &mut [*mut u8],
+        lens: &[usize],
+        is_output: &[u8],
+        scalar_bytes: &[u8],
+        grid: usize,
+        wg_size: u32,
+    ) {
+        let msl_c = std::ffi::CString::new(msl).unwrap();
+        let name_c = std::ffi::CString::new(kernel_name).unwrap();
+        unsafe {
+            infunx_metal_launch(
+                msl_c.as_ptr(), name_c.as_ptr(),
+                bufs.as_ptr(), lens.as_ptr(), is_output.as_ptr(),
+                bufs.len() as i32,
+                scalar_bytes.as_ptr(), scalar_bytes.len(),
+                grid as u32, wg_size,
+            );
         }
     }
-    out
-}
-
-fn fft(s: &[f32]) -> Vec<f32> {
-    // v0.1 DFT (no optimization); SPIR-V backend will use FFT pattern.
-    let n = s.len();
-    let mut out = vec![0.0f32; 2 * n];
-    for k in 0..n {
-        let (mut re, mut im) = (0.0f32, 0.0f32);
-        for (j, &v) in s.iter().enumerate() {
-            let angle = -2.0 * std::f32::consts::PI * k as f32 * j as f32 / n as f32;
-            re += v * angle.cos(); im += v * angle.sin();
-        }
-        out[2 * k] = re; out[2 * k + 1] = im;
+    /// Non-compute pipeline (rasterization / ray tracing) submission placeholder.
+    /// Syntax is defined and IR is generated, but this host runtime has not
+    /// implemented MTLRenderPipelineState / ray tracing pipeline submission yet.
+    pub fn submit_pipeline(stage: &str, name: &str) {
+        println!("[infunx] {} pipeline '{}' submission: not implemented on this host", stage, name);
     }
-    out
 }
-// ---- end runtime ----
+// ---- end submit runtime ----
 "#;
 
-fn count_braces(s: &str) -> i32 {
-    s.chars().fold(0, |acc, c| match c {
-        '{' => acc + 1,
-        '}' => acc - 1,
-        _ => acc,
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Compute,   // gpu fn
+    Vertex,    // vertex fn
+    Fragment,  // fragment fn
+    Mesh,      // mesh fn
+    RayGen,    // raygen fn
+    Hit,       // hit fn
+    Miss,      // miss fn
 }
 
-/// Convert `for x in slice {` to `for x in slice.iter_mut() {`
-/// when slice is a simple identifier. v0.1 assumes GPU loops mutate elements.
-fn convert_for(line: &str) -> String {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with("for ") { return line.to_string(); }
-    let indent = &line[..line.len() - trimmed.len()];
-    let body = trimmed.strip_prefix("for ").unwrap();
-    let in_pos = match body.find(" in ") { Some(p) => p, None => return line.to_string() };
-    let var = body[..in_pos].trim();
-    let rest = &body[in_pos + 4..];
-    let brace_pos = match rest.find('{') { Some(p) => p, None => return line.to_string() };
-    let expr = rest[..brace_pos].trim();
-    let tail = &rest[brace_pos..];
-    let simple = !expr.is_empty()
-        && expr.chars().all(|c| c.is_alphanumeric() || c == '_')
-        && !expr.chars().next().unwrap().is_ascii_digit();
-    if simple {
-        format!("{}for {} in {}.iter_mut() {}", indent, var, expr, tail)
-    } else {
-        line.to_string()
-    }
-}
-
-/// Transpile Infunx source into Rust source (CPU backend).
-pub fn transpile(src: &str) -> Result<String, String> {
-    let mut out = String::new();
-    out.push_str(RUNTIME);
-    out.push('\n');
-
-    let mut lines = src.lines().peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("gpu fn ") {
-            // Emit as ordinary Rust function.
-            out.push_str(&line.replacen("gpu fn ", "fn ", 1));
-            out.push('\n');
-            let mut depth = count_braces(trimmed);
-            while depth > 0 {
-                match lines.next() {
-                    Some(l) => {
-                        out.push_str(&convert_for(l));
-                        out.push('\n');
-                        depth += count_braces(l.trim());
-                    }
-                    None => return Err("unterminated gpu fn body".to_string()),
-                }
-            }
-        } else {
-            out.push_str(line);
-            out.push('\n');
+impl Stage {
+    pub fn from_keyword(kw: &str) -> Option<Stage> {
+        match kw {
+            "gpu" => Some(Stage::Compute),
+            "vertex" => Some(Stage::Vertex),
+            "fragment" => Some(Stage::Fragment),
+            "mesh" => Some(Stage::Mesh),
+            "raygen" => Some(Stage::RayGen),
+            "hit" => Some(Stage::Hit),
+            "miss" => Some(Stage::Miss),
+            _ => None,
         }
     }
+    pub fn keyword(&self) -> &'static str {
+        match self {
+            Stage::Compute => "gpu fn",
+            Stage::Vertex => "vertex fn",
+            Stage::Fragment => "fragment fn",
+            Stage::Mesh => "mesh fn",
+            Stage::RayGen => "raygen fn",
+            Stage::Hit => "hit fn",
+            Stage::Miss => "miss fn",
+        }
+    }
+    /// Whether this stage can be lowered to WGSL (and thus SPIR-V / MSL) by naga.
+    /// WGSL has @compute / @vertex / @fragment; it has no ray tracing execution models.
+    pub fn has_wgsl_lowering(&self) -> bool {
+        matches!(self, Stage::Compute | Stage::Vertex | Stage::Fragment)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub ty: String,
+    pub is_slice: bool,
+    pub is_output: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Kernel {
+    pub name: String,
+    pub stage: Stage,
+    pub params: Vec<Param>,
+    pub ret: String,
+    pub body: Vec<String>,
+}
+
+fn brace_delta(s: &str) -> i32 {
+    s.chars().fold(0, |a, c| match c { '{' => a + 1, '}' => a - 1, _ => a })
+}
+
+/// Try to parse a shader declaration header like `gpu fn name(...) -> ret {`.
+fn parse_header(line: &str) -> Option<(Stage, String, Vec<Param>, String)> {
+    let t = line.trim();
+    let mut parts = t.splitn(2, " fn ");
+    let kw = parts.next()?;
+    let stage = Stage::from_keyword(kw)?;
+    let rest = parts.next()?;
+    let paren = rest.find('(')?;
+    let name = rest[..paren].trim().to_string();
+    let after = &rest[paren + 1..];
+    let close = after.find(')')?;
+    let params_str = &after[..close];
+    let tail = &after[close + 1..];
+    let ret = match tail.find("->") {
+        Some(p) => tail[p + 2..].trim().trim_end_matches('{').trim().to_string(),
+        None => "()".to_string(),
+    };
+    let mut params = Vec::new();
+    for raw in params_str.split(',') {
+        let raw = raw.trim();
+        if raw.is_empty() { continue; }
+        let colon = raw.find(':')?;
+        params.push(Param {
+            name: raw[..colon].trim().to_string(),
+            ty: raw[colon + 1..].trim().to_string(),
+            is_slice: raw.contains('['),
+            is_output: raw.contains("&mut"),
+        });
+    }
+    Some((stage, name, params, ret))
+}
+
+/// Parse GPU shader declarations out of the source. Rust segments pass through unchanged.
+pub fn parse_kernels(src: &str) -> Result<(Vec<Kernel>, String), String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut kernels = Vec::new();
+    let mut rust_lines: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        if let Some((stage, name, params, ret)) = parse_header(lines[i]) {
+            let mut depth = brace_delta(lines[i]);
+            let mut body = Vec::new();
+            i += 1;
+            while i < lines.len() && depth > 0 {
+                body.push(lines[i].to_string());
+                depth += brace_delta(lines[i]);
+                i += 1;
+            }
+            if depth != 0 { return Err(format!("{} {}: unterminated body", stage.keyword(), name)); }
+            kernels.push(Kernel { name, stage, params, ret, body });
+        } else {
+            rust_lines.push(lines[i].to_string());
+            i += 1;
+        }
+    }
+    Ok((kernels, rust_lines.join("\n")))
+}
+
+/// Generate a CPU-side submit wrapper: same name/signature as the GPU shader,
+/// but its body submits the real GPU kernel (call site stays passthrough).
+fn gen_submit_wrapper(k: &Kernel) -> Result<String, String> {
+    let params: Vec<String> = k.params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
+    let ret_suffix = if k.ret == "()" { String::new() } else { format!(" -> {}", k.ret) };
+    let mut s = String::new();
+    s.push_str("#[allow(unused_variables)]\n");
+    s.push_str(&format!("fn {}({}){} {{\n", k.name, params.join(", "), ret_suffix));
+
+    match k.stage {
+        Stage::Compute => {
+            let out = k.params.iter().find(|p| p.is_output)
+                .ok_or_else(|| format!("gpu fn {}: need an &mut slice output", k.name))?;
+            let msl = gpu::compile_kernel_msl(k)?;
+            let msl_lit = format!("r#\"{}\"#", msl);
+            s.push_str(&format!("    let __msl = {};\n", msl_lit));
+            s.push_str("    let mut __bufs: Vec<*mut u8> = Vec::new();\n");
+            s.push_str("    let mut __lens: Vec<usize> = Vec::new();\n");
+            s.push_str("    let mut __is_out: Vec<u8> = Vec::new();\n");
+            for p in &k.params {
+                if p.is_slice {
+                    let ptr = if p.is_output {
+                        format!("{}.as_mut_ptr() as *mut u8", p.name)
+                    } else {
+                        format!("{}.as_ptr() as *mut u8", p.name)
+                    };
+                    s.push_str(&format!("    __bufs.push({});\n", ptr));
+                    s.push_str(&format!("    __lens.push({}.len() * std::mem::size_of::<f32>());\n", p.name));
+                    s.push_str(&format!("    __is_out.push({});\n", if p.is_output { 1 } else { 0 }));
+                }
+            }
+            s.push_str("    let mut __scalar: Vec<u8> = Vec::new();\n");
+            for p in &k.params {
+                if !p.is_slice {
+                    if p.ty.contains("f32") || p.ty.contains("f64") {
+                        s.push_str(&format!("    __scalar.extend_from_slice(&({} as f32).to_le_bytes());\n", p.name));
+                    } else {
+                        s.push_str(&format!("    __scalar.extend_from_slice(&({} as u32).to_le_bytes());\n", p.name));
+                    }
+                }
+            }
+            s.push_str(&format!(
+                "    infunx_rt::launch(__msl, \"{}\", &mut __bufs, &__lens, &__is_out, &__scalar, {}.len(), {});\n",
+                k.name, out.name, gpu::WG
+            ));
+        }
+        other => {
+            s.push_str(&format!("    infunx_rt::submit_pipeline(\"{:?}\", \"{}\");\n", other, k.name));
+            // Return a placeholder zero value so generated Rust compiles and runs;
+            // real return values need pipeline execution (documented, not implemented).
+            if k.ret != "()" {
+                s.push_str("    Default::default()\n");
+            }
+        }
+    }
+    s.push_str("}\n\n");
+    Ok(s)
+}
+
+/// Transpile Infunx source into Rust source: Rust passthrough + submit wrappers.
+pub fn transpile(src: &str) -> Result<String, String> {
+    let (kernels, rust) = parse_kernels(src)?;
+    let mut out = String::new();
+    out.push_str(RT);
+    out.push('\n');
+    for k in &kernels {
+        out.push_str(&gen_submit_wrapper(k)?);
+    }
+    out.push_str(&rust);
+    out.push('\n');
     Ok(out)
 }
 
@@ -127,31 +292,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_gpu_keyword() {
-        let src = "gpu fn f(x: f32) -> f32 { x }\n";
+    fn rust_segment_passes_through_verbatim() {
+        let src = "fn main() {\n    let x = 1 + 2;\n    println!(\"{}\", x);\n}\n";
         let out = transpile(src).unwrap();
-        assert!(out.contains("fn f(x: f32) -> f32"));
+        assert!(out.contains("let x = 1 + 2;"));
+        assert!(out.contains("println!(\"{}\", x);"));
+    }
+
+    #[test]
+    fn gpu_fn_becomes_submit_wrapper_not_rust_body() {
+        let src = "gpu fn f(a: &[f32], o: &mut [f32]) {\nlet i = block_idx()*block_dim()+thread_idx();\no[i] = a[i];\n}\n";
+        let out = transpile(src).unwrap();
+        assert!(out.contains("fn f(a: &[f32], o: &mut [f32])"));
+        assert!(out.contains("infunx_rt::launch"));
+        assert!(out.contains("__is_out.push(1)"));
+        assert!(!out.contains("__tid"));
+        assert!(!out.contains("o[i] = a[i]"));
+    }
+
+    #[test]
+    fn kernel_declaration_removed_from_cpu_output() {
+        let src = "gpu fn f(o: &mut [f32]) {\no[0]=1.0;\n}\nfn main(){}\n";
+        let out = transpile(src).unwrap();
         assert!(!out.contains("gpu fn"));
     }
 
     #[test]
-    fn converts_for_to_iter_mut() {
-        let src = "gpu fn f(s: &mut [f32]) -> () {\nfor p in s {\n*p = *p + 1.0;\n}\n}\n";
-        let out = transpile(src).unwrap();
-        assert!(out.contains("for p in s.iter_mut()"));
-    }
-
-    #[test]
-    fn injects_runtime_builtins() {
-        let out = transpile("fn main() {}\n").unwrap();
-        assert!(out.contains("fn sum"));
-        assert!(out.contains("fn gaussian_blur"));
-        assert!(out.contains("fn fft"));
-    }
-
-    #[test]
-    fn rejects_unterminated_body() {
-        let src = "gpu fn f() {\nlet x = 1;\n";
+    fn rejects_kernel_without_output() {
+        let src = "gpu fn f(a: &[f32]) {\nlet x = a[0];\n}\n";
         assert!(transpile(src).is_err());
+    }
+
+    #[test]
+    fn parses_all_shader_stages() {
+        let src = r#"
+gpu fn c(o: &mut [f32]) { o[0] = 1.0; }
+vertex fn v(vertex_id: u32) -> vec4 { return vec4(0.0, 0.0, 0.0, 1.0); }
+fragment fn f(color: vec4) -> vec4 { return color; }
+mesh fn m() {}
+raygen fn r() {}
+hit fn h() {}
+miss fn s() {}
+fn main() {}
+"#;
+        let (ks, _) = parse_kernels(src).unwrap();
+        assert_eq!(ks.len(), 7);
+        assert_eq!(ks[0].stage, Stage::Compute);
+        assert_eq!(ks[1].stage, Stage::Vertex);
+        assert_eq!(ks[2].stage, Stage::Fragment);
+        assert_eq!(ks[3].stage, Stage::Mesh);
+        assert_eq!(ks[4].stage, Stage::RayGen);
+        assert_eq!(ks[5].stage, Stage::Hit);
+        assert_eq!(ks[6].stage, Stage::Miss);
+        let out = transpile(src).unwrap();
+        assert!(out.contains("submit_pipeline"));
+        assert!(!out.contains("vertex fn"));
+        assert!(!out.contains("raygen fn"));
     }
 }

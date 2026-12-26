@@ -1,311 +1,156 @@
-# Infunx Language Specification (Draft)
+# Infunx Language Specification
 
-> Status: draft. Only decisions explicitly made by steve are recorded here.
-> Open questions are marked **TODO** and are not decided.
-
----
-
-## 1. What Infunx is
-
-Infunx is **not a standalone compiler**. It is a higher-level source abstraction on top of Rust:
-
-- Developers write Infunx source.
-- Infunx transpiles into standard Rust (CPU side) + SPIR-V (GPU side).
-- Final compilation is done by `rustc`.
-
-Goal: **single-source heterogeneous computing** — treat the GPU as a CPU-like execution unit that excels at parallelism. "Give work to whoever is good at it."
+> Status: draft 0.1+render. 仅记录已定决策；标 `TODO` 的未定。术语见仓库根 `README.md`。
+> 本文是**语法规范**（权威）；开发者怎么用见 `GUIDE.md`。
 
 ---
 
-## 2. Source model
+## 1. 定位
 
-An Infunx source file contains two kinds of code, mixed in one file:
+Infunx = **Rust（CPU 侧）+ vooda（GPU 侧）**，一份 `.infx` 源码混写，编译成多段二进制分工协作 = **伪单一源异构**。
 
-| Kind | Language | Compiles to |
-|---|---|---|
-| CPU | plain Rust, syntax unchanged | Rust → `rustc` |
-| GPU | **vooda** syntax | SPIR-V |
+- **CPU 侧**：Rust 语法透传，在 CPU 执行。
+- **GPU 侧**：vooda 着色器函数，直接编译成 GPU kernel 管线，不降级成 Rust、不做软件模拟。
+- **CPU 提交 kernel**：每个 GPU 函数生成同名提交 wrapper，调用点不变；一条执行流跨越 CPU 与 GPU。
 
-### 2.1 vooda
-
-- vooda is a CUDA-like GPU language with **Rust-like high-level syntax**.
-- It compiles down to SPIR-V for cross-platform GPU execution.
-- Name honors CUDA and Voodoo.
-- Approach inspired by early BrookGPU: make all GPUs programmable through a portable IR.
-
-**Mixing syntax (DECIDED 12-17): keyword `gpu`.**
-- A GPU function is written as `gpu fn name(...) { ... }` inside a normal Infunx file.
-- Since the source is transpiled anyway, the keyword is translated into whatever internal form is needed.
-- Developers do not write `#[...]` attributes.
-
-### 2.2 vooda memory model (DECIDED 12-17)
-
-- Developers see **shared memory**: host and GPU appear to work on the same data.
-- The **compiler** is responsible for data movement:
-  - inserts explicit `memcpy` (host → device before launch, device → host after);
-  - applies automatic optimizations (e.g. eliminating unnecessary copies).
-- Developers do not manually manage device buffers or copy commands.
-- Goal: GPU programming feels like writing normal Rust over shared memory.
-
-### 2.3 Two-layer syntax (DECIDED 12-17)
-
-vooda has **two layers** — low-level primitives exist but are for deep optimization only:
-
-| Layer | Who uses it | Content |
-|---|---|---|
-| **Built-in functions (high)** | normal developers | call ready-made functions directly as syntax; no thread index / tile / low-level details |
-| **Primitives (low)** | optimization only | thread index, tile, shared memory, explicit control |
-
-Normal developers write built-in function calls. They do **not** see or write primitives. This is the whole point of the abstraction.
-
-### 2.4 Built-in function catalog (DECIDED 12-17)
-
-Available as direct syntax (steve's list):
-
-- **Image / rendering**: pixel brighten, refraction / scattering / reflection, 3D rendering
-- **Math / signal**: sum (reduction), FFT, convolution, matrix multiply, normalization
-- **Crypto**: SHA-256 / SHA-512 (subject to verification — see note)
-- **Gaussian family**: Gaussian blur, Gaussian noise, and other Gaussian-based ops
-
-> Note on SHA: hash algorithms are mostly sequential chaining; GPUs accelerate them only in specific modes (e.g. multi-message parallel hashing). Whether to include them depends on the use case — **TODO: verify actual GPU speedup**.
-
-### 2.5 Dual-backend compilation (DECIDED 12-17)
-
-Single-source heterogeneous = compile the **same** vooda code twice:
-
-```
-gpu fn / built-in
-  ├─ → SPIR-V → GPU backend → GPU execution
-  └─ → CPU multithreaded code → CPU execution (simulation/fallback)
-```
-
-- Runtime picks backend by device capability; on hosts without a GPU, the CPU backend runs with identical semantics.
-- CPU drives the GPU (scheduling, memory via shared memory) so GPUs that cannot manage themselves appear "independent". This is the meaning of **true single-source heterogeneous (even if simulated)**.
-
-**TODO (not decided):**
-- Exact syntax of built-in calls and `gpu fn` parameters.
-- Which built-ins land in v1.
-- Primitive syntax (thread index, tile) — needed eventually, details open.
+不做 CPU fallback（§2.5 双后端编译已删除）：SPIR-V 是唯一 GPU IR；没有 GPU 就不跑。
 
 ---
 
-## 3. L1 functions as syntax
+## 2. 术语与产物层级
 
-- L1 functions are library-level functions that require no device/privilege and no permission check.
-- In Infunx, L1 functions are exposed as **built-in syntax**: developers call them directly, **without writing `use` or `crate`**.
-- **Binding mechanism (DECIDED 12-17):** L1 functions are resolved at **compile time to a fixed PIC function entry**; the generated code is a **direct `jmp`** to that entry. No runtime address table, no `use`/`crate`.
-- This matches the OS-level fixed-address design (§5): L1 addresses are fixed per version, append-only.
-
-**TODO (not decided):**
-- Naming convention for L1 built-ins (prefix / namespace / bare name).
-- Full L1 built-in list.
+见 `README.md`：`.infx 源码` → `infx 字节码`（CPU 原生码 + vooda IR，面向分发）→ `完整机器码`（绑定具体硬件）。当前实现为单机直出 CPU 可执行 + GPU IR，infx 字节码分发格式尚未实现。
 
 ---
 
-## 4. Compilation pipeline
+## 3. 类型系统
 
-```
-Infunx source
-  ├─ CPU part (plain Rust) ──────────────► Rust source ──rustc──► host binary
-  ├─ vooda part ──► SPIR-V ──► GPU backend compiler ──► GPU binary
-  └─ vooda part ──► CPU multithreaded code ──rustc──► CPU fallback binary
-```
+### 3.1 标量
+`f32` · `i32` · `u32` · `bool`
 
-- Rust syntax passes through **unchanged**.
-- Infunx-only syntax (L1 built-ins, vooda) is expanded into function calls / SPIR-V / CPU-parallel code by the transpiler.
-- The vooda part produces **two backends** (§2.5); runtime selects one.
-- No stable ABI promise yet (see §5).
+### 3.2 向量与矩阵（渲染转正，v0.1 计算线原推 v0.2）
+| 类型 | 说明 |
+|---|---|
+| `vec2` / `vec3` / `vec4` | f32 分量短向量 |
+| `ivec2` / `ivec3` / `ivec4` | i32 分量 |
+| `uvec2` / `uvec3` / `uvec4` | u32 分量 |
+| `mat3` / `mat4` | 3×3 / 4×4 f32 矩阵（列主序） |
+| `quat` | 四元数（旋转） |
 
----
+> 决策：向量/矩阵在**渲染线是第一层刚需**（表达力，非性能糖），推翻「v0.1 不做向量类型」——那条仅适用纯计算线。
 
-## 5. Memory platform (OS-level, future)
-
-- In the target OS, shared spaces (FM bands, library code) live in kernel/fixed address space, unreadable by normal processes.
-- Functions are static PIC; a call is a single PC switch (no memory read unless self-modifying).
-- Shared-space layout is fixed per OS version (append-only, never reorder). Therefore **code is not portable across OS versions**.
-- L1 functions are called via fixed addresses (no address table); EL2/EL3 entrances are fixed 128-bit entries.
-- User-custom libraries normally replace an existing library: recompile the entrance; the entrance itself stays fixed.
+### 3.3 几何结构
+`triangle`（三顶点）· `ray`（origin + dir）· `aabb`（min + max）· `hit`（t + normal + 命中信息）
 
 ---
 
-## 6. Open questions
+## 4. 着色器函数（GPU 侧）
 
-1. L1 built-in naming and full list.
-2. vooda v1 feature scope: types, loops, thread indexing, tiles.
-3. Exact `gpu fn` syntax and shared-memory view.
-4. GPU backend compiler strategy (SPIR-V → Vulkan / Metal / OpenGL binary shaders).
+所有 GPU 函数用关键字前缀声明，混写在 `.infx` 中，开发者不写 `#[...]` 属性。
 
-## 7. Decisions log
-
-- 12-17: mixing syntax = `gpu fn` keyword (option C).
-- 12-17: vooda memory model = shared memory view, compiler inserts explicit memcpy + optimizations.
-- 12-17: L1 binding = compile-time direct `jmp` to fixed PIC entry, no `use`/`crate`.
-
----
-
-## 8. Grammar v0.1 / v0.2 (REDEFINED 12-18)
-
-> Earlier v0.1 syntax sugar (sum/max/fft/matmul/blur as built-ins) is **removed**.
-> v0.1 is now the **low-level foundation**; automatic high-level ops come in v0.2.
-
-### 8.1 v0.1 Rust-side L1 functions (pure compute, common, complex)
-
-These are L1 pure-compute functions available as syntax in v0.1. They are complex but fundamental and commonly used:
-
-- `zip` and other collection operations
-- `sha256` / cryptographic hashes
-- **GUI algorithm**: from a UI tree, compute drawing methods and points; derive each UI element's front/back order (z-order) and covered area. **Does NOT compute per-pixel rendering.**
-
-All are L1 (no permission), callable directly, no `use`/`crate`. On host: dynamic-library linking; in OS: fixed-address direct `jmp`.
-
-### 8.2 v0.1 vooda syntax (low-level, hard to read)
-
-v0.1 vooda exposes only the **lowest-level primitives**:
-
-- explicit `memcpy` (host ↔ device)
-- thread index (thread id / block id)
-- tile operations
-- basic compute primitives
-
-These are deliberately low-level. Automatic high-level operations are **NOT** in v0.1.
-
-### 8.3 v0.2 (later, not now)
-
-v0.2 adds compiler-automatic high-level operations:
-- pixel rendering, gaussian blur, sum/reduction, convolution, FFT, matmul, etc.
-
-These were previously (mistakenly) placed in v0.1; they belong here.
-
-### 8.4 Compiler output
-
-```
-infunx source → transpiler → {
-    *.rs      (CPU/Rust side, compiled by rustc; L1 funcs via dynamic lib)
-    *.spv     (vooda → SPIR-V 1.6)
+### 4.1 计算着色器
+```rust
+gpu fn name(slice_params..., scalar_params...) {
+    let i = block_idx() * block_dim() + thread_idx();
+    ...
 }
 ```
+- 内置线程坐标：`thread_idx()` / `block_idx()` / `block_dim()`（无需 `use`/`crate`）。
+- 允许 `gpu fn` 之间互调（编译器内联）。
 
-### 8.5 GPU backend target (DECIDED 12-18)
-
-- SPIR-V **has versions**: 1.0 … 1.6 (latest, 2021, still revised). We target **SPIR-V 1.6** (matches Vulkan 1.3).
-- vooda compiler emits **optimized SPIR-V 1.6**; the driver turns it into machine code.
-- **Metal does not consume SPIR-V natively** (it uses MSL → AIR → metallib). Path: `SPIR-V → SPIRV-Cross → MSL → Metal compiler`. No VM/OS workaround needed for now.
-
----
-
-## 9. GPU status (DECIDED 12-18)
-
-- GPU is **not an external device**. It is a form of **single-source heterogeneous computing** — a compute domain like the CPU.
-- Therefore GPU calls **do not go through L2** (L2 is for real external devices: window, file, network).
-- GPU is implicitly available to developers (no permission gate at call site).
-
-## 10. Binding modes (DECIDED 12-18)
-
-| Mode | Library binding | Address |
+### 4.2 光栅化着色器（graphics pipeline）
+| 函数 | Vulkan 阶段 | 作用 |
 |---|---|---|
-| Current host (macOS App) | dynamic library linking | resolved at runtime (ASLR) |
-| Future OS | fixed-address direct `jmp` to PIC entry | compile-time known, append-only |
+| `vertex fn` | Vertex Shader | 每个顶点算裁剪空间位置 + 传递属性 |
+| `fragment fn` | Fragment Shader | 每个片元算颜色 |
+| `mesh fn` | Mesh Shader（可选） | 几何放大，替代 vertex+tess+geometry |
 
-Same syntax in both modes; only the compiler's binding backend differs.
+内置语义变量：`vertex_id` · `instance_id` · `position` · `frag_coord` · `color`。
+**光栅化 + 深度测试是固定管线**，开发者不写；光栅化阶段由编译器/runtime 注入。
 
----
-
-## 11. Syntax sugar & library levels (DECIDED 12-18)
-
-### 11.1 Developer-facing model
-
-Developers do **not** see L1/L2/L3. Levels are an **internal implementation detail** visible only after Infunx is transpiled into vooda + Rust.
-
-What developers see is a single question per function: **does it need permission?**
-
-| Developer view | Backing level | Examples |
+### 4.3 光线追踪着色器（ray tracing pipeline）
+| 函数 | Vulkan 阶段 | 作用 |
 |---|---|---|
-| Pure compute (no permission) | L1 | compression, encryption, **GUI layout algorithm**, zip, sha256; GPU-side L1 compute funcs also exist |
-| Device access (needs permission) | L2 | mouse, keyboard, disk, screen |
-| FM / ISC shared memory | L3 | publish/subscribe, cross-service communication |
+| `raygen fn` | RayGenerationKHR | 入口，每个像素发一条光线 |
+| `hit fn` | ClosestHitKHR / AnyHitKHR | 命中几何体时着色 |
+| `miss fn` | MissKHR | 未命中时着色 |
 
-> Note: automatic high-level GPU ops (blur, rendering, sum, fft, matmul, convolution) are **v0.2**, not v0.1. GPU-side L1 pure-compute functions exist in v0.1 but are low-level (see §8.2).
+内置：`trace_ray(ray, scene)` · `ray_origin()` · `ray_dir()` · `scene`（封装 BLAS/TLAS，开发者不手写加速结构）。
+`intersection` / `callable` 阶段 → TODO（高级，暂不做）。
 
-### 11.2 Permission semantics
-
-- L2 functions are compressed to one line of code, but **implicitly check permissions** and **explicitly report errors** on denial.
-- Developers do not write the check; the compiler inserts it.
-- L3 functions (FM / ISC) always route through the L3 entrance.
-
-### 11.3 Rule for the compiler
-
-The compiler holds an internal table: `function name -> (level, permission requirement)`.
-- Developer calls are level-agnostic.
-- After transpile to vooda + Rust, the level determines the binding:
-  - L1 → direct call (dynamic lib on host, PIC jmp on OS)
-  - L2 → entrance call with permission check + error
-  - L3 → ISC entrance
+> **硬件约束**：硬件光追需 `SPV_KHR_ray_tracing` + `RayTracingKHR` + `VK_KHR_acceleration_structure` + `VK_KHR_ray_tracing_pipeline`，是可选扩展、与 SPIR-V 版本基本无关。HD530(Metal 3) 不支持 → 同份源码降级为 compute 软件光追（BVH 遍历）；支持硬件 RT 的显卡走硬件路径。
 
 ---
 
-## 12. Memory boundaries & dual artifact (DECIDED 12-18)
+## 5. 内存模型
 
-### 12.1 Host memory reality (macOS)
-
-- The compiler decides, based on current device/environment, which memory addresses are usable.
-- **macOS kernel space must not be touched** (user process cannot; enforced by hardware).
-- **A reserved "forbidden zone" is defined** to hold Earth's function library and related data. Generated code must not access it.
-- The compiler emits **address-boundary checks** so generated code cannot cross into kernel space or the forbidden zone.
-
-### 12.2 Dual artifact
-
-- Infunx v0.1 contains BOTH vooda and Rust.
-- The compiler produces **two artifacts**:
-  - **CPU artifact** (Rust source → rustc)
-  - **GPU artifact** (vooda → SPIR-V 1.6)
-- The CPU artifact can **link and launch** the GPU artifact at runtime.
-- The developer sees **one source file**; the dual nature is invisible.
-
-### 12.3 vooda base semantics (v0.1, required)
-
-v0.1 vooda must have real base semantics — not just syntax placeholders:
-- explicit memcpy (host ↔ device)
-- thread index (thread id / block id)
-- tile operations
-- basic compute primitives
-
-### 12.4 Library binding on host
-
-- On host (macOS), L1 functions are resolved by **dynamic library linking**; the compiler determines usable addresses at compile time based on environment.
-- Fixed-address direct `jmp` is the future-OS mode only.
+- **共享内存视图**：开发者看到 host 与 GPU 操作同一份数据。
+- **memcpy 编译器注入**：启动前 host→device、完成后 device→host；**开发者不写 memcpy**。
+- **tile**（`tile::<T,H,W>()`）：逻辑分块，具体落到哪种存储类由编译器决定（与「存储类由编译器决定」不冲突）。
+- **sync()**（完整版）：映射到 `OpControlBarrier Workgroup Device AcquireRelease|WorkgroupMemory|CrossWorkgroupMemory` = block 内等齐 + 完整内存栅栏（含 device 可见性）。**不含跨 block 全局等齐**（CUDA grid sync 是另一套机制）。
 
 ---
 
-## 13. Execution model (DECIDED 12-18)
+## 6. 内置函数库
 
-### 13.1 One source, multiple异构 binary segments
+### 6.1 几何与数学（渲染基础）
+- 向量：`dot` · `cross` · `normalize` · `length` · `distance` · `reflect` · `refract` · `lerp`
+- 矩阵：`transform(mat, vec)` · `mul` · `transpose` · `inverse`
+- 几何：`intersect_ray_triangle` · `intersect_ray_aabb`（软件光追/求交基础）
 
-- A single Infunx source file compiles into **multiple binary segments** that cooperate — NOT two copies of the same functionality.
-- Each process has a CPU thread/process and GPU machine code available at any time.
-- The compiler decides which segments run on CPU and which on GPU, by hardware strength.
+### 6.2 计算（CPU 侧 L1 纯计算函数，无权限）
+`zip` 类集合操作 · `sha256` 类加密哈希 · `gui_layout`（UI 树→绘制方法/点位/z序/覆盖面积，不算像素）
 
-### 13.2 Example: transformer
+### 6.3 原子
+`atomic_add(&mut x, v)`（并行累加必需）
 
-```
-single Infunx source:
-  embedding(...)   -> CPU segment
-  tensor_op(...)   -> GPU segment
-  output(...)      -> CPU segment
-```
+> 高级自动算子（gaussian blur / sum / conv / FFT / matmul 内置 / 像素渲染）→ v0.2，由 v0.1 原语组合或编译器自动生成。
 
-Runtime flow:
-1. CPU runs embedding.
-2. CPU copies commands/data to GPU and rings the doorbell (GPU is always on standby).
-3. GPU runs tensor computation autonomously.
-4. On completion, control returns to CPU, which wakes up and continues with output.
+---
 
-### 13.3 Developer view
+## 7. 绑定与执行流
 
-- Developer writes **one source file**.
-- The heterogeneity (CPU segment / GPU segment / doorbell handoff) is invisible.
-- Compiler inserts the CPU↔GPU handoff.
+### 7.1 统一的 jmp 模型
+L1 / L2 / L3 全是 jmp，区别只在目标：
+| 级别 | jmp 目标 | 发生什么 |
+|---|---|---|
+| L1 | 函数入口 | 直接执行 |
+| L2 | entrance 入口 | 执行流接管：权限检查 + 挂起调用方 |
+| L3 | ISC entrance 入口 | 执行流接管：ISC 路由 |
 
-### 13.4 GPU toolchain
+jmp 到 entrance 入口即完成执行流接管。
 
-- SPIR-V toolchain will be installed (via Rust `naga` crate: pure Rust, no Vulkan SDK / brew needed).
-- vooda → SPIR-V 1.6; driver → machine code.
+### 7.2 L1 绑定（当前 macOS）
+- 大函数（sha256 / GUI 布局）→ dylib 动态链接；小函数（zip / thread_idx）→ inline。
+- PIC 固定地址 jmp → 未来 OS 专属，编译器留开关。
+- 频繁 jmp 本身不是瓶颈（直接 jmp 分支预测近乎 100%）；陷阱是为省 jmp 盲目 inline 大函数导致 i-cache 膨胀。
+
+### 7.3 执行模型
+CPU 跑 CPU 段 → 遇 GPU 函数：拷指令 + doorbell → CPU 挂起（不忙等） → GPU 执行 → 返回结果唤醒 CPU → CPU 继续。开发者写顺序代码，**无 async/await**。
+
+调度取向：CPU/GPU 延迟相同时优先卸载到 GPU，让 CPU 留守主力调度。
+
+---
+
+## 8. 目标与边界
+
+- **目标硬件**：HD530（当前 Intel Mac，Metal 3，走 compute 管线验证；光栅化待 runtime 扩展）；后续 Windows 独显（GTX960M→RTX4060）开硬件光追。
+- **GPU IR**：SPIR-V 1.6（对应 Vulkan 1.3）；Metal 路径经 `SPIRV-Cross → MSL`（或 naga 直出 MSL），不碰图形管线之外的 VM。
+- **v0.2 及以后**：高级自动算子、向量/矩阵在纯计算线的自动向量化、cooperative grid sync、Warp 原语的跨平台抽象。
+
+---
+
+## 9. 决策记录
+
+### 既定原则
+- infunx = Rust(CPU) + vooda(GPU)，一份源码混写；CPU 透传，gpu fn 直连 GPU；CPU 提交 kernel，伪单一源异构。
+- 一份源码多段二进制；CPU 主导，doorbell + 挂起唤醒，无 async/await。
+- GPU 不是外部设备，不走 L2，隐式可用；SPIR-V 1.6 目标；无 CPU fallback（§2.5 删除）。
+- 目标 HD530；L1/L2/L3 全 jmp，L2/L3 jmp 到 entrance 完成接管；延迟相同时优先 GPU。
+- v0.1 语法：sync 完整版、gpu fn 可互调、无 warp 原语；memcpy 编译器注入。
+- 渲染语法（12-26 定）：全做光栅化 + 光追；向量/矩阵转正为第一层原语；光追语法预留 + 软件光追（HD530 无硬件 RT）。
+
+### 悬而未决 / TODO
+- infx 字节码分发格式的实现（架构已定，见 `README.md`）。
+- warp 原语的跨平台宽度抽象。
+- intersection / callable 光追阶段。

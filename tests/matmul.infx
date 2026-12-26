@@ -1,0 +1,28 @@
+// Infunx 0.1 — basic matrix multiplication (C = A * B), row-major.
+// Pseudo single-source heterogeneous:
+//   - Rust below passes through to CPU verbatim.
+//   - gpu fn matmul is compiled directly to a GPU kernel (SPIR-V 1.6).
+//   - Calling matmul(...) submits the kernel; one flow spans CPU and GPU.
+
+gpu fn matmul(a: &[f32], b: &[f32], c: &mut [f32], n: usize) {
+    let i = block_idx() * block_dim() + thread_idx();
+    let row = i / n;
+    let col = i % n;
+    let mut acc = 0.0f32;
+    for k in 0..n {
+        acc = acc + a[row * n + k] * b[k * n + col];
+    }
+    c[i] = acc;
+}
+
+fn main() {
+    let n = 2usize;
+    let a = vec![1.0f32, 2.0, 3.0, 4.0];
+    let b = vec![5.0f32, 6.0, 7.0, 8.0];
+    let mut c = vec![0.0f32; n * n];
+    matmul(&a, &b, &mut c, n);  // submits GPU kernel to Metal; GPU writes c
+    println!("C={:?}", c);
+    // A*B = [[19,22],[43,50]] — computed on the real Metal GPU
+    assert_eq!(c, vec![19.0f32, 22.0, 43.0, 50.0]);
+    println!("METAL MATMUL OK");
+}

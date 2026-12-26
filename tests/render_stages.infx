@@ -1,0 +1,31 @@
+// Infunx render syntax sample — rasterization + ray tracing stages.
+// Verifies parsing and GPU IR generation (WGSL/SPIR-V/MSL for vertex/fragment).
+// Ray tracing stages are parsed; hardware RT requires SPV_KHR_ray_tracing (not on HD530).
+
+vertex fn vs(vertex_id: u32, position: vec3) -> vec4 {
+    return vec4(position.x, position.y, position.z, 1.0);
+}
+
+fragment fn fs(color: vec4) -> vec4 {
+    return color;
+}
+
+raygen fn rg() {
+    let r = ray(ray_origin(), ray_dir());
+    let h = trace_ray(r, scene);
+}
+
+hit fn on_hit(hit: hit) -> vec4 {
+    return vec4(1.0, 0.0, 0.0, 1.0);
+}
+
+miss fn on_miss() -> vec4 {
+    return vec4(0.0, 0.0, 0.0, 1.0);
+}
+
+fn main() {
+    // Stage submission is a documented placeholder on this host runtime.
+    vs(0u32, vec3(0.0, 0.0, 0.0));
+    fs(vec4(1.0, 1.0, 1.0, 1.0));
+    println!("render stages parsed and submitted (placeholder)");
+}

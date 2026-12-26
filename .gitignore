@@ -1,2 +1,5 @@
 compiler/target/
-spirv-tools/target/
+compiler/runtime/*.dylib
+*.spv
+*.wgsl
+*.metal
