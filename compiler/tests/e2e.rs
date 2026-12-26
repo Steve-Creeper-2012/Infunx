@@ -169,7 +169,7 @@ fn render_stages_gpu_ir_generated() {
     let out = String::from_utf8_lossy(&t.stdout).to_string();
     assert!(out.contains("(vertex fn)"));
     assert!(out.contains("(fragment fn)"));
-    assert!(out.contains("no WGSL lowering"), "raygen/hit/miss must be honestly reported: {}", out);
+    assert!(out.contains("no direct SPIR-V lowering"), "raygen/hit/miss must be honestly reported: {}", out);
     let spv = fs::read(dir.join("render_vs.spv")).unwrap();
     let words: Vec<u32> = spv.chunks(4).map(|c| u32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect();
     assert_eq!(words[0], 0x07230203);
@@ -288,4 +288,58 @@ fn mode_infxir_packs_cpu_and_vooda_source() {
     assert_eq!(ir.shaders[0].stage, infunx_compiler::Stage::Compute);
     assert!(ir.shaders[0].source.contains("gpu fn matmul"));
     assert_eq!(ir.meta.get("format").unwrap(), "infxir");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn vooda02_raster_triangle_real_gpu() {
+    let dir = tmpdir("raster");
+    let infx = fs::read_to_string(sample("triangle.infx")).unwrap();
+    let infx_path = dir.join("triangle.infx");
+    let rs_path = dir.join("triangle.rs");
+    let bin_path = dir.join("triangle_bin");
+    fs::write(&infx_path, &infx).unwrap();
+    let compiler_bin = env!("CARGO_BIN_EXE_infunx-compiler");
+    let t = Command::new(compiler_bin)
+        .arg("--dump-ir").arg(&infx_path).arg(&rs_path).output().unwrap();
+    assert!(t.status.success(), "transpile: {}", String::from_utf8_lossy(&t.stderr));
+    // Vertex & fragment must both lower to SPIR-V 1.6 (authoritative IR).
+    for name in ["vs", "fs"] {
+        let spv = fs::read(dir.join(format!("triangle_{}.spv", name))).unwrap();
+        assert_eq!(&spv[0..4], &0x07230203u32.to_le_bytes());
+    }
+    let c = Command::new("rustc")
+        .arg(&rs_path)
+        .arg("-L").arg(format!("native={}", runtime_dir().display()))
+        .arg("-o").arg(&bin_path).output().unwrap();
+    assert!(c.status.success(), "rustc: {}", String::from_utf8_lossy(&c.stderr));
+    let r = Command::new(&bin_path).output().unwrap();
+    let stdout = String::from_utf8_lossy(&r.stdout);
+    assert!(stdout.contains("CENTER=[0, 0, 255, 255]"), "{}", stdout);
+    assert!(stdout.contains("RASTER TRIANGLE OK"), "{}", stdout);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn vooda02_geometry_builtins_real_gpu() {
+    let src = r#"
+gpu fn geom(a: &[f32], o: &mut [f32], n: usize) {
+    let i = block_idx() * block_dim() + thread_idx();
+    if i < n {
+        let v = vec3(a[i * 3], a[i * 3 + 1], a[i * 3 + 2]);
+        let u = vec3(1.0, 0.0, 0.0);
+        o[i] = dot(v, u) + length(v) - distance(v, u);
+    }
+}
+fn main() {
+    let a = vec![3.0f32, 4.0, 0.0];
+    let mut o = vec![0.0f32; 1];
+    geom(&a, &mut o, 1);
+    let expect = 3.0 + 5.0 - 20.0f32.sqrt();
+    println!("GEOM={}", o[0]);
+    assert!((o[0] - expect).abs() < 0.001);
+}
+"#;
+    let (stdout, stderr) = compile_and_run(src, "geom");
+    assert!(stdout.contains("GEOM=3.527864"), "{} {}", stdout, stderr);
 }

@@ -1,0 +1,27 @@
+// Infunx 0.2 — rasterization closed loop: draw a red triangle offscreen.
+// vertex/fragment -> WGSL -> SPIR-V 1.6 (authoritative) -> MSL -> Metal render pipeline.
+
+vertex fn vs(vertex_id: u32, verts: &[f32]) -> vec4 {
+    let x = verts[vertex_id * 3];
+    let y = verts[vertex_id * 3 + 1];
+    let z = verts[vertex_id * 3 + 2];
+    return vec4(x, y, z, 1.0);
+}
+
+fragment fn fs(color: vec4) -> vec4 {
+    return vec4(1.0, 0.0, 0.0, 1.0);
+}
+
+fn main() {
+    // Full-screen triangle in NDC (covers most of the viewport).
+    let verts = vec![-1.0f32, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0];
+    let w = 4i32;
+    let h = 4i32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    render(&verts, &mut pixels, w, h, 3);
+    // BGRA: center should be red (B=0,G=0,R=255,A=255)
+    let c = ((2 * w + 2) * 4) as usize;
+    println!("CENTER={:?}", &pixels[c..c + 4]);
+    assert_eq!(pixels[c + 2], 255, "center red channel should be 255");
+    println!("RASTER TRIANGLE OK");
+}

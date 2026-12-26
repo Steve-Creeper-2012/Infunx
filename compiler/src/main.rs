@@ -74,10 +74,8 @@ fn main() {
     if dump_ir {
         for k in &kernels {
             match infunx_compiler::gpu::compile_kernel(k) {
-                Ok((wgsl, spv)) => {
-                    let w = dir.join(format!("{}_{}.wgsl", stem, k.name));
+                Ok((_note, spv)) => {
                     let s = dir.join(format!("{}_{}.spv", stem, k.name));
-                    fs::write(&w, &wgsl).ok();
                     let bytes: Vec<u8> = spv.iter().flat_map(|x| x.to_le_bytes()).collect();
                     fs::write(&s, &bytes).ok();
                     println!("[ir] {} ({}) -> {} ({} words)", k.name, k.stage.keyword(), s.display(), spv.len());

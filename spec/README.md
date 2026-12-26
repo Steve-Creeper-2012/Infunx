@@ -1,7 +1,8 @@
 # Infunx Language Specification
 
-> Status: draft 0.1+render. 仅记录已定决策；标 `TODO` 的未定。术语见仓库根 `README.md`。
+> Status: **vooda 0.2**（3D 渲染完备版）。仅记录已定决策；标 `TODO` 的未定。术语见仓库根 `README.md`。
 > 本文是**语法规范**（权威）；开发者怎么用见 `GUIDE.md`。
+> 版本沿革：0.1 = 计算（gpu fn）+ 底层原语；**0.2 = 全量 3D 渲染（几何计算 / 光栅化 / 光线追踪）**，CPU 侧 Rust 透传规则不变。
 
 ---
 
@@ -151,6 +152,50 @@ CPU 跑 CPU 段 → 遇 GPU 函数：拷指令 + doorbell → CPU 挂起（不�
 - 渲染语法（12-26 定）：全做光栅化 + 光追；向量/矩阵转正为第一层原语；光追语法预留 + 软件光追（HD530 无硬件 RT）。
 
 ### 悬而未决 / TODO
-- infx 字节码分发格式的实现（架构已定，见 `README.md`）。
 - warp 原语的跨平台宽度抽象。
 - intersection / callable 光追阶段。
+
+---
+
+## 10. vooda 0.2 — 3D 渲染完备版（2026-12-26 定）
+
+CPU 侧 Rust 透传规则**不变**；vooda 侧升级到 0.2，全量支持 3D 渲染。
+
+### 10.1 编译枢纽：SPIR-V 1.6（权威 IR，直接生成）
+- vooda **直接生成 SPIR-V 1.6**（`compiler/src/spv.rs`），**WGSL 中转已彻底移除**。
+- 流程：vooda body → 结构化 AST → SPIR-V SSA 指令（显式基本块/控制流）→ 优化 pass → SPIR-V 词流。
+- 编译器拥有优化阶段：`spv::optimize` 在 SPIR-V 词流上做常量折叠（OpFAdd/OpFMul/OpFSub → OpConstant），可扩展 DCE/CSE/peephole。
+- 理由：Windows/Vulkan 原生吃 SPIR-V 零转译；可手工插 SPIR-V 指令做算子调优/深度优化；光追是 SPIR-V 原生扩展（`SPV_KHR_ray_tracing`）。
+- 已验证闭环：`直接 SPIR-V 1.6 → naga spv-in → msl-out → MSL → metallib → Metal 真机`。
+- **平台适配边界**：跨平台只换两件事 ① 探测 `DeviceCaps` ② 打包/落地（MSL/metallib vs 原生 SPIR-V，Mach-O vs PE）；核心编译逻辑一行不改。
+- 已直出 SPIR-V 的 stage：compute（`gpu fn`）、vertex、fragment；mesh / raygen / hit / miss 暂无直接 SPIR-V 降级（诚实报错）。
+
+### 10.2 DeviceCaps（能力决策）
+平台无关的能力结构，由适配层填充：
+- `hardware_ray_tracing: bool`（Vulkan `RayTracingKHR` / Metal `supportsRayTracing`）
+- `float64: bool`、`subgroup_size: u32`、`max_workgroup_size: u32`、`spirv_extensions: Vec<String>`
+- 编译器据此决定：生成哪些 `OpCapability`/`OpExtension`；光追走硬件还是软件降级。
+
+### 10.3 光追双轨（C 方案）
+| 能力 | 路径 | 说明 |
+|---|---|---|
+| 无 `RayTracingKHR`（HD530） | 软件光追 | `trace_ray` 降级为 compute 里的 BVH 遍历，naga 可处理，本机真机可跑 |
+| 有 `RayTracingKHR`（Windows 独显） | 硬件光追 | 手写 `SPV_KHR_ray_tracing` 指令（naga 不支持该 capability，需自写 SPIR-V 词流） |
+
+同一份源码按 `DeviceCaps` 自动切换。
+
+### 10.4 3D 渲染语法
+- **几何计算**：`vec2/3/4` `ivec*` `uvec*` `mat3/4` `quat`；`dot/cross/normalize/length/distance/reflect/refract/lerp`；`transform(mat,vec)` / `mul` / `transpose` / `inverse`；`triangle/ray/aabb/hit`。
+- **光栅化**：`vertex fn` / `fragment fn` / `mesh fn`；语义变量 `vertex_id/instance_id/position/frag_coord/color`；固定光栅化+深度测试由编译器注入。
+- **光线追踪**：`raygen fn` / `hit fn` / `miss fn`；`trace_ray(ray, scene)` / `ray_origin()` / `ray_dir()` / `scene`。
+
+### 10.5 落地顺序（以"能写游戏、流畅渲染"为目标）
+1. 几何计算内置 + `DeviceCaps` + 直接 SPIR-V 生成 + 优化 pass（✅ 已完成，真机验证）
+2. 光栅化真机闭环（vertex/fragment → 直接 SPIR-V → MSL → 离屏渲染出画面，读像素验证）（✅ 已完成）
+3. 渲染管线要素补全：深度缓冲、顶点属性插值、变换矩阵、面剔除/混合等（进行中）
+4. 软件光追（compute BVH，HD530 可跑）
+5. 硬件光追（`SPV_KHR_ray_tracing`，等 Windows 独显）
+
+### 10.6 平台现状
+- **当前仅 macOS**（HD530 / UHD617，Metal 3）。核心层跨平台一致，Windows 适配正在为此预留。
+- 已验证：直接 SPIR-V 生成（compute/vertex/fragment，24 测试全过）、离屏光栅化（红色三角形）、几何内置真机、SPIR-V→MSL 枢纽闭环。

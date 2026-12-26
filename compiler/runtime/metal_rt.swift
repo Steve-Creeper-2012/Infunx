@@ -156,3 +156,61 @@ public func infunx_metal_compile(
     }
     return 1
 }
+
+/// Offscreen rasterization: vertex + fragment MSL -> render pipeline -> draw triangle
+/// -> read back BGRA pixels into `outPixels`.
+@_cdecl("infunx_metal_render")
+public func infunx_metal_render(
+    _ vsMsl: UnsafePointer<CChar>,
+    _ fsMsl: UnsafePointer<CChar>,
+    _ verts: UnsafeRawPointer,
+    _ vertBytes: Int,
+    _ outPixels: UnsafeMutableRawPointer,
+    _ width: Int32,
+    _ height: Int32,
+    _ vertexCount: Int32
+) {
+    guard let dev = MTLCreateSystemDefaultDevice() else {
+        fputs("[infunx] no Metal device\n", stderr); return
+    }
+    let vsLib: MTLLibrary, fsLib: MTLLibrary
+    do {
+        vsLib = try dev.makeLibrary(source: String(cString: vsMsl), options: nil)
+        fsLib = try dev.makeLibrary(source: String(cString: fsMsl), options: nil)
+    } catch {
+        fputs("[infunx] render MSL compile error: \(error)\n", stderr); return
+    }
+    let desc = MTLRenderPipelineDescriptor()
+    desc.vertexFunction = vsLib.makeFunction(name: "vs") ?? vsLib.makeFunction(name: "vs_")
+    desc.fragmentFunction = fsLib.makeFunction(name: "fs") ?? fsLib.makeFunction(name: "fs_")
+    desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+    let pipe: MTLRenderPipelineState
+    do { pipe = try dev.makeRenderPipelineState(descriptor: desc) }
+    catch { fputs("[infunx] render pipeline error: \(error)\n", stderr); return }
+
+    let w = Int(width), h = Int(height)
+    let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+    texDesc.usage = [.renderTarget, .shaderRead]
+    let tex = dev.makeTexture(descriptor: texDesc)!
+    let vertBuf = dev.makeBuffer(bytes: verts, length: max(vertBytes, 4), options: .storageModeShared)!
+    let sizesBuf = dev.makeBuffer(length: 16, options: .storageModeShared)!
+
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = tex
+    pass.colorAttachments[0].loadAction = .clear
+    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+    pass.colorAttachments[0].storeAction = .store
+
+    let q = dev.makeCommandQueue()!
+    let cmd = q.makeCommandBuffer()!
+    let enc = cmd.makeRenderCommandEncoder(descriptor: pass)!
+    enc.setRenderPipelineState(pipe)
+    enc.setVertexBuffer(vertBuf, offset: 0, index: 0)
+    enc.setVertexBuffer(sizesBuf, offset: 0, index: 1)
+    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Int(vertexCount))
+    enc.endEncoding()
+    cmd.commit()
+    cmd.waitUntilCompleted()
+    if let err = cmd.error { fputs("[infunx] render GPU error: \(err)\n", stderr); return }
+    tex.getBytes(outPixels, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+}

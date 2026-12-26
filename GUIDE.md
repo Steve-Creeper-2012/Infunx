@@ -56,7 +56,7 @@ cd compiler/runtime && ./build.sh && cd ..
 # 2. 构建编译器
 cargo build --release
 
-# 3. 编译 .infx（--gpu 产出 WGSL / SPIR-V / MSL）
+# 3. 编译 .infx（--gpu 产出 SPIR-V 1.6 / MSL）
 ./target/release/infunx-compiler --gpu ../tests/matmul.infx /tmp/matmul.rs
 
 # 4. 链接本机 Metal runtime 并运行（真 GPU 执行）
@@ -66,7 +66,7 @@ rustc /tmp/matmul.rs -L native="$(pwd)/runtime" -o /tmp/matmul
 
 产物：
 - `/tmp/matmul.rs`：CPU 侧 Rust（Rust 段透传 + 每个 GPU 函数的同名提交 wrapper，内嵌 MSL）。
-- `/tmp/matmul_matmul.wgsl` / `.spv`：GPU IR（SPIR-V 1.6，parse-back 闭环）。
+- `/tmp/matmul_matmul.spv`：GPU IR（直接生成的 SPIR-V 1.6，parse-back 闭环）。
 - `/tmp/matmul_matmul.metal`：MSL（naga 直出，供 Metal 后端）。
 
 ---
@@ -120,7 +120,7 @@ rustc /tmp/app.rs -L native="$(pwd)/runtime" -o /tmp/app   # 先得到 CPU 原�
 ./target/release/infunx-compiler --mode=infxir --cpu-bin /tmp/app ../tests/matmul.infx /tmp/app.infxir
 # /tmp/app.infxir = manifest + CPU Mach-O + vooda 源码段，交给目标机按硬件编译
 
-# 额外：导出 WGSL / SPIR-V 1.6 / MSL 供验证
+# 额外：导出 SPIR-V 1.6 / MSL 供验证
 ./target/release/infunx-compiler --dump-ir ../tests/matmul.infx /tmp/out.rs
 ```
 
@@ -145,8 +145,8 @@ buffer 布局（对齐 naga MSL 输出）：`[[buffer(0..S-1)]]` 为 slice 参�
 | 能力 | 状态 |
 |---|---|
 | `gpu fn` 计算着色器（含 `thread_idx/block_idx/block_dim`、`for 0..n`、标量参数） | ✅ 本机真 Metal GPU 验证（2×2、8×8 矩阵乘法结果正确） |
-| WGSL → SPIR-V 1.6 + parse-back 闭环 | ✅ 验证通过 |
-| WGSL → MSL（naga `msl-out`，合法 `[[buffer(N)]]`） | ✅ 验证通过（无 `user(fake0)`） |
+| vooda → 直接 SPIR-V 1.6（无 WGSL 中转）+ parse-back 闭环 | ✅ 验证通过 |
+| SPIR-V → MSL（naga spv-in + msl-out，合法 `[[buffer(N)]]`） | ✅ 验证通过（无 `user(fake0)`） |
 | 向量/矩阵类型、几何数学内置、光栅化/光追着色器 | ⚠️ **语法与规范已定义，编译器可解析并生成对应 GPU IR；但未在本机 GPU 上做光栅化/光追端到端真机验证** |
 | 硬件光线追踪 | ❌ HD530 无 RT 单元、不暴露 `SPV_KHR_ray_tracing`；硬件 RT 路径需在支持 DXR/VK_KHR_ray_tracing 的显卡（如 Windows RTX）上验证 |
 | 软件光追（compute BVH 遍历） | ⚠️ 设计路线，未实现 |

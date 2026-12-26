@@ -12,6 +12,8 @@
 //! raygen/hit/miss (ray tracing). See spec/README.md.
 
 pub mod gpu;
+pub mod caps;
+pub mod spv;
 pub mod infxir;
 
 /// Submit runtime injected into generated CPU source.
@@ -119,9 +121,36 @@ mod infunx_rt {
             );
         }
     }
-    /// Non-compute pipeline (rasterization / ray tracing) submission placeholder.
-    /// Syntax is defined and IR is generated, but this host runtime has not
-    /// implemented MTLRenderPipelineState / ray tracing pipeline submission yet.
+    #[link(name = "infunx_metal", kind = "dylib")]
+    extern "C" {
+        fn infunx_metal_render(
+            vs_msl: *const std::ffi::c_char,
+            fs_msl: *const std::ffi::c_char,
+            verts: *const u8,
+            vert_bytes: usize,
+            out_pixels: *mut u8,
+            width: i32,
+            height: i32,
+            vertex_count: i32,
+        );
+    }
+    /// Offscreen rasterization: vertex + fragment MSL -> render pipeline -> pixels.
+    pub fn render(
+        vs_msl: &str, fs_msl: &str,
+        verts: &[f32], out_pixels: &mut [u8],
+        width: i32, height: i32, vertex_count: i32,
+    ) {
+        let vs = std::ffi::CString::new(vs_msl).unwrap();
+        let fs = std::ffi::CString::new(fs_msl).unwrap();
+        unsafe {
+            infunx_metal_render(
+                vs.as_ptr(), fs.as_ptr(),
+                verts.as_ptr() as *const u8, verts.len() * std::mem::size_of::<f32>(),
+                out_pixels.as_mut_ptr(), width, height, vertex_count,
+            );
+        }
+    }
+    /// Non-compute pipeline (mesh / ray tracing) submission placeholder.
     pub fn submit_pipeline(stage: &str, name: &str) {
         println!("[infunx] {} pipeline '{}' submission: not implemented on this host", stage, name);
     }
@@ -164,11 +193,6 @@ impl Stage {
             Stage::Miss => "miss fn",
         }
     }
-    /// Whether this stage can be lowered to WGSL (and thus SPIR-V / MSL) by naga.
-    /// WGSL has @compute / @vertex / @fragment; it has no ray tracing execution models.
-    pub fn has_wgsl_lowering(&self) -> bool {
-        matches!(self, Stage::Compute | Stage::Vertex | Stage::Fragment)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -208,7 +232,11 @@ fn parse_header(line: &str) -> Option<(Stage, String, Vec<Param>, String)> {
     let params_str = &after[..close];
     let tail = &after[close + 1..];
     let ret = match tail.find("->") {
-        Some(p) => tail[p + 2..].trim().trim_end_matches('{').trim().to_string(),
+        Some(p) => {
+            let r = &tail[p + 2..];
+            let end = r.find('{').unwrap_or(r.len());
+            r[..end].trim().to_string()
+        }
         None => "()".to_string(),
     };
     let mut params = Vec::new();
@@ -334,6 +362,42 @@ pub fn transpile(src: &str) -> Result<String, String> {
     transpile_with_libs(src, &std::collections::BTreeMap::new())
 }
 
+/// Expand a `render(verts, out_pixels, w, h, count);` call into the real
+/// offscreen rasterization submission, embedding vertex/fragment MSL produced
+/// via the SPIR-V hub from the source's `vertex fn` / `fragment fn`.
+fn expand_render_calls(rust: &str, kernels: &[Kernel]) -> Result<String, String> {
+    if !rust.contains("render(") { return Ok(rust.to_string()); }
+    let vs = kernels.iter().find(|k| k.stage == Stage::Vertex)
+        .ok_or("render(): no vertex fn defined")?;
+    let fs = kernels.iter().find(|k| k.stage == Stage::Fragment)
+        .ok_or("render(): no fragment fn defined")?;
+    let vs_msl = gpu::compile_kernel_msl(vs)?;
+    let fs_msl = gpu::compile_kernel_msl(fs)?;
+
+    let mut out = String::new();
+    for line in rust.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("render(") && trimmed.ends_with(';') {
+            let indent = &line[..line.len() - trimmed.len()];
+            let inner = &trimmed["render(".len()..trimmed.len() - 2]; // strip trailing ");"
+            let args: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+            if args.len() != 5 {
+                return Err(format!("render() expects 5 args (verts, out_pixels, w, h, vertex_count), got {}", args.len()));
+            }
+            out.push_str(&format!("{}let __vs_msl = r#\"{}\"#;\n", indent, vs_msl));
+            out.push_str(&format!("{}let __fs_msl = r#\"{}\"#;\n", indent, fs_msl));
+            out.push_str(&format!(
+                "{}infunx_rt::render(__vs_msl, __fs_msl, {}, {}, {}, {}, {});\n",
+                indent, args[0], args[1], args[2], args[3], args[4]
+            ));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
 /// Transpile with per-shader precompiled metallib paths (mode=full).
 /// Keys are shader names; values are paths to .metallib files embedded via include_bytes!.
 pub fn transpile_with_libs(src: &str, libs: &std::collections::BTreeMap<String, String>) -> Result<String, String> {
@@ -344,6 +408,9 @@ pub fn transpile_with_libs(src: &str, libs: &std::collections::BTreeMap<String, 
     for k in &kernels {
         out.push_str(&gen_submit_wrapper(k, libs.get(&k.name).map(|s| s.as_str()))?);
     }
+    let rust = if kernels.iter().any(|k| k.stage == Stage::Vertex || k.stage == Stage::Fragment) {
+        expand_render_calls(&rust, &kernels)?
+    } else { rust };
     out.push_str(&rust);
     out.push('\n');
     Ok(out)
